@@ -1,0 +1,71 @@
+/* Badge injected at the head of each Gmail thread row's subject cell. */
+
+.cax-badge {
+  display: inline-block;
+  flex: 0 0 auto;
+  margin-right: 8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font: 700 10px/16px "Google Sans", Roboto, Arial, sans-serif;
+  letter-spacing: 0.4px;
+  white-space: nowrap;
+  vertical-align: middle;
+  cursor: default;
+  border: 1px solid transparent;
+}
+
+.cax-badge[data-verdict="SPAM"] {
+  background: #fce8e6;
+  border-color: #f5b7b1;
+  color: #b3261e;
+}
+
+.cax-badge[data-verdict="UNSURE"] {
+  background: #fef7e0;
+  border-color: #f2d492;
+  color: #9a6700;
+}
+
+.cax-badge[data-verdict="HAM"] {
+  background: #e6f4ea;
+  border-color: #b7dfc3;
+  color: #1e7a3c;
+}
+
+.cax-badge[data-verdict="PENDING"] {
+  background: #f1f3f4;
+  border-color: #e0e3e5;
+  color: #80868b;
+}
+
+.cax-badge[data-verdict="ERROR"] {
+  background: #f1f3f4;
+  border-color: #e0e3e5;
+  color: #d93025;
+}
+
+/* Gmail's dark theme paints the row background near-black; the light chips
+   above turn into glare, so soften them to tinted outlines instead. */
+@media (prefers-color-scheme: dark) {
+  .cax-badge[data-verdict="SPAM"] {
+    background: rgba(217, 48, 37, 0.18);
+    border-color: rgba(242, 139, 130, 0.5);
+    color: #f28b82;
+  }
+  .cax-badge[data-verdict="UNSURE"] {
+    background: rgba(249, 171, 0, 0.18);
+    border-color: rgba(253, 214, 99, 0.5);
+    color: #fdd663;
+  }
+  .cax-badge[data-verdict="HAM"] {
+    background: rgba(52, 168, 83, 0.16);
+    border-color: rgba(129, 201, 149, 0.45);
+    color: #81c995;
+  }
+  .cax-badge[data-verdict="PENDING"],
+  .cax-badge[data-verdict="ERROR"] {
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: #9aa0a6;
+  }
+}

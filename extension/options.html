@@ -1,0 +1,64 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>CyberAstryx Inbox Guard</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <h1>CyberAstryx Inbox Guard</h1>
+
+  <label class="row toggle">
+    <input type="checkbox" id="enabled">
+    <span>Badge Gmail rows</span>
+  </label>
+
+  <label class="row toggle">
+    <input type="checkbox" id="showHam">
+    <span>Show badges on clean mail too</span>
+  </label>
+
+  <h2>Server</h2>
+
+  <label class="row">
+    <span class="lbl">API URL</span>
+    <input type="text" id="apiUrl" placeholder="http://127.0.0.1:8000" spellcheck="false">
+  </label>
+
+  <label class="row">
+    <span class="lbl">API key</span>
+    <input type="password" id="apiKey" placeholder="sk-spam-…" spellcheck="false">
+  </label>
+
+  <p class="hint">
+    Leave the key blank if <code>api_keys.json</code> is empty — the server runs
+    open in that case.
+  </p>
+
+  <h2>Decision thresholds</h2>
+
+  <label class="row">
+    <span class="lbl">Min confidence</span>
+    <input type="number" id="confMin" min="0" max="1" step="0.01">
+  </label>
+
+  <label class="row">
+    <span class="lbl">Min spam_prob</span>
+    <input type="number" id="spamMin" min="0" max="1" step="0.01">
+  </label>
+
+  <p class="hint">
+    Defaults mirror the n8n <em>If</em> node. Anything the model calls spam
+    below these bars is badged <strong>CHECK</strong> rather than SPAM.
+  </p>
+
+  <div class="actions">
+    <button id="save" class="primary">Save</button>
+    <button id="test">Test connection</button>
+  </div>
+
+  <p id="status" class="status"></p>
+
+  <script src="options.js"></script>
+</body>
+</html>
