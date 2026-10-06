@@ -5,10 +5,19 @@ Edit this file to match your dataset and hardware.
 
 import os
 
+# Every path below is resolved against spam_detection/, so the trainer, the
+# predictor and the API server all work regardless of the launch directory.
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def _path(*parts: str) -> str:
+    return os.path.join(BASE_DIR, *parts)
+
 # ─────────────────────────────────────────────
 # DATASET SETTINGS
 # ─────────────────────────────────────────────
-DATA_PATH = "data/processed_data_clean.parquet"          # path to your CSV file
+# 58,868 emails (Enron/TREC, ~58.6% spam). To train on the output of
+# `dataset_pipeline.py --merge` instead, point this at data/unified_dataset.csv.
+DATA_PATH = _path("data", "processed_data_clean.parquet")
 TEXT_COL      = "full_text"               # column name for email/SMS text
 LABEL_COL     = "label"                   # column name for labels ("ham" / "spam")
 ENCODING      = "utf-8"                   # CSV file encoding
@@ -57,10 +66,11 @@ TRANSFORMER = {
 # ─────────────────────────────────────────────
 # OUTPUT PATHS
 # ─────────────────────────────────────────────
-BASELINE_MODEL_PATH     = "outputs/models/baseline_bilstm"
-TRANSFORMER_MODEL_PATH  = "outputs/models/bert_spam"
-TOKENIZER_PATH          = "outputs/models/tokenizer.json"
-REPORTS_DIR             = "outputs/reports"
+BASELINE_MODEL_PATH     = _path("outputs", "models", "baseline_bilstm")
+TRANSFORMER_MODEL_PATH  = _path("outputs", "models", "bert_spam")
+TOKENIZER_PATH          = _path("outputs", "models", "tokenizer.json")
+REPORTS_DIR             = _path("outputs", "reports")
+LOGS_DIR                = _path("outputs", "logs")
 
 # ─────────────────────────────────────────────
 # GPU SETTINGS

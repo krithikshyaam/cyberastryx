@@ -4,6 +4,11 @@ evaluator.py - Evaluation metrics, confusion matrix, and training plots.
 
 import os
 import numpy as np
+import matplotlib
+# Plots are only ever saved to files. The non-interactive backend also keeps
+# this safe off the main thread, where the server's background retrain runs —
+# the Windows default (TkAgg) must not be touched from any other thread.
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import (

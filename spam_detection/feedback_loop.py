@@ -5,12 +5,15 @@ How it works:
   1. Your n8n workflow labels emails (SPAM or HAM)
   2. When you correct a wrong prediction, n8n calls POST /feedback
   3. Corrections are stored in data/feedback_store.jsonl
-  4. When enough corrections accumulate, the model retrains automatically
-  5. New model replaces old one — zero downtime via hot-swap
+  4. Once enough accumulate, POST /feedback/retrain (or the CLI, or a cron
+     job) retrains on the full corpus plus every correction so far
+  5. A retrain started through the API hot-swaps the served model when it
+     finishes; after a CLI retrain, restart api_server.py
 
 n8n Integration:
   Add an HTTP Request node after your "If" node that calls:
     POST http://YOUR_SERVER:8000/feedback
+    Authorization: Bearer <your API key>
     {
       "text"           : "{{ $json.emailText }}",
       "correct_label"  : "HAM",          ← what it actually was
@@ -20,7 +23,8 @@ n8n Integration:
 
 Usage:
     python feedback_loop.py --status          # show pending feedback
-    python feedback_loop.py --retrain         # force retrain now
+    python feedback_loop.py --retrain         # retrain if the thresholds are met
+    python feedback_loop.py --retrain --force # retrain now regardless
     python feedback_loop.py --retrain --min 10  # retrain if >= 10 samples
 """
 
@@ -28,18 +32,18 @@ import os
 import sys
 import json
 import time
-import shutil
 import argparse
 import hashlib
 import logging
+import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 import pandas as pd
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from src import config
 
 log = logging.getLogger("feedback")
 logging.basicConfig(
@@ -49,11 +53,15 @@ logging.basicConfig(
 )
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
-FEEDBACK_STORE  = Path("data/feedback_store.jsonl")       # raw corrections
-RETRAIN_LOG     = Path("data/retrain_history.json")       # history of retrains
-AUGMENTED_CSV   = Path("data/augmented_dataset.csv")      # base + feedback merged
+DATA_DIR        = Path(__file__).resolve().parent / "data"
+FEEDBACK_STORE  = DATA_DIR / "feedback_store.jsonl"       # raw corrections
+RETRAIN_LOG     = DATA_DIR / "retrain_history.json"       # history of retrains
+AUGMENTED_CSV   = DATA_DIR / "augmented_dataset.csv"      # base + feedback merged
 
 FEEDBACK_STORE.parent.mkdir(parents=True, exist_ok=True)
+
+# The API appends from FastAPI's threadpool while mark_used rewrites the file.
+_store_lock = threading.Lock()
 
 
 # ── Feedback Store ────────────────────────────────────────────────────────────
@@ -86,7 +94,7 @@ class FeedbackStore:
             "timestamp"       : datetime.utcnow().isoformat() + "Z",
             "used_in_retrain" : False,
         }
-        with open(self.path, "a") as f:
+        with _store_lock, open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
         log.info(
             f"Feedback stored: email={email_id[:8]} "
@@ -99,7 +107,7 @@ class FeedbackStore:
         if not self.path.exists():
             return []
         records = []
-        with open(self.path) as f:
+        with open(self.path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line:
@@ -119,16 +127,15 @@ class FeedbackStore:
 
     def mark_used(self, ids: list):
         """Mark records as used in retraining."""
-        all_records = self.load_all()
-        id_set = set(ids)
-        updated = []
-        for r in all_records:
-            if r["id"] in id_set:
-                r["used_in_retrain"] = True
-            updated.append(r)
-        with open(self.path, "w") as f:
-            for r in updated:
-                f.write(json.dumps(r) + "\n")
+        with _store_lock:
+            all_records = self.load_all()
+            id_set = set(ids)
+            for r in all_records:
+                if r["id"] in id_set:
+                    r["used_in_retrain"] = True
+            with open(self.path, "w", encoding="utf-8") as f:
+                for r in all_records:
+                    f.write(json.dumps(r) + "\n")
 
     def get_stats(self) -> dict:
         records = self.load_all()
@@ -151,84 +158,65 @@ class FeedbackStore:
 
 class DatasetAugmenter:
     """
-    Merges base training data with feedback corrections.
-    Wrong predictions are upsampled 3x (they're the most informative).
+    Merges the training corpus with feedback corrections.
+
+    A correction overrides any identical text in the corpus. Wrong predictions
+    are upsampled in the training split only: upsampling before the split would
+    put copies of the same email in both train and test and inflate the metrics.
     """
 
-    def __init__(
-        self,
-        base_csv   : str = "data/spam.csv",
-        unified_csv: str = "data/unified_dataset.csv",
-    ):
-        # Use unified if available, else base
-        self.base_path = unified_csv if Path(unified_csv).exists() else base_csv
+    def __init__(self, base_path: str = None):
+        # The same corpus trainer.py uses, so a retrain never quietly swaps the
+        # served model onto a different (or much smaller) dataset.
+        self.base_path = base_path or config.DATA_PATH
 
-    def build_augmented_dataset(
+    def build_splits(
         self,
         feedback_records: list,
-        output_path     : str = str(AUGMENTED_CSV),
+        output_path     : Path = AUGMENTED_CSV,
         wrong_upsample  : int = 3,
-    ) -> pd.DataFrame:
+    ):
         """
-        Combine base dataset with feedback corrections.
+        Returns ((train_df, val_df, test_df), augmented_size).
 
         Args:
-            feedback_records: List of feedback records from FeedbackStore
-            output_path     : Where to save the augmented CSV
-            wrong_upsample  : How many times to duplicate wrong predictions
+            feedback_records: every record in the FeedbackStore — not just the
+                              pending ones, or the next retrain would forget
+                              the corrections the previous one learned from
+            output_path     : where to save base + corrections, for inspection
+            wrong_upsample  : total copies of each wrong prediction in train
         """
-        # Load base
-        log.info(f"Loading base dataset from {self.base_path}...")
-        base = pd.read_csv(self.base_path)
+        from src.data_loader import load_dataset, split_dataset
 
-        # Normalize base columns
-        if "Category" in base.columns:
-            base["label"] = base["Category"].map({"ham": 0, "spam": 1})
-            base["text"]  = base["Message"]
-        base = base[["text", "label"]].dropna()
-        base["label"]  = base["label"].astype(int)
-        base["source"] = "base"
-        base["weight"] = 1.0
+        base = load_dataset(self.base_path)[["text", "label"]].copy()
+        base["source"]    = "base"
+        base["was_wrong"] = False
 
-        log.info(f"Base dataset: {len(base):,} samples")
-
-        if not feedback_records:
-            log.info("No feedback records — using base dataset only.")
-            augmented = base
+        if feedback_records:
+            fb = pd.DataFrame(feedback_records).rename(columns={"correct_label": "label"})
+            fb = fb.drop_duplicates(subset=["text"], keep="last")   # latest correction wins
+            fb = fb[["text", "label", "was_wrong"]].assign(source="feedback")
+            base = base[~base["text"].isin(fb["text"])]
+            augmented = pd.concat([base, fb], ignore_index=True)
         else:
-            fb_df = pd.DataFrame(feedback_records)
-            fb_df = fb_df.rename(columns={"correct_label": "label"})
-            fb_df["source"] = "feedback"
+            augmented = base
+        augmented["was_wrong"] = augmented["was_wrong"].astype(bool)
 
-            # Wrong predictions get upsampled
-            wrong_df   = fb_df[fb_df["was_wrong"] == True].copy()
-            correct_df = fb_df[fb_df["was_wrong"] == False].copy()
-            wrong_df["weight"]   = float(wrong_upsample)
-            correct_df["weight"] = 1.0
-
-            # Upsample wrong predictions
-            wrong_up = pd.concat([wrong_df] * wrong_upsample, ignore_index=True)
-
-            fb_combined = pd.concat([correct_df, wrong_up], ignore_index=True)
-            fb_combined = fb_combined[["text", "label", "source", "weight"]]
-
-            log.info(
-                f"Feedback: {len(fb_df)} records "
-                f"({len(wrong_df)} wrong × {wrong_upsample}x upsample = {len(wrong_up)} added)"
-            )
-
-            augmented = pd.concat([base, fb_combined], ignore_index=True)
-
-        augmented = augmented.drop_duplicates(subset=["text"])
-        augmented.to_csv(output_path, index=False)
-
-        n_spam = augmented["label"].sum()
-        n_ham  = (augmented["label"] == 0).sum()
+        augmented[["text", "label", "source"]].to_csv(output_path, index=False)
         log.info(
             f"Augmented dataset: {len(augmented):,} samples "
-            f"(ham={n_ham:,}, spam={n_spam:,}) → saved to {output_path}"
+            f"({len(feedback_records)} feedback) -> saved to {output_path}"
         )
-        return augmented
+
+        train_df, val_df, test_df = split_dataset(augmented)
+
+        wrong = train_df[train_df["was_wrong"]]
+        if len(wrong) and wrong_upsample > 1:
+            train_df = pd.concat([train_df] + [wrong] * (wrong_upsample - 1), ignore_index=True)
+            train_df = train_df.sample(frac=1, random_state=config.RANDOM_SEED)
+            log.info(f"Upsampled {len(wrong)} wrong predictions x{wrong_upsample} in train split")
+
+        return (train_df, val_df, test_df), len(augmented)
 
 
 # ── Retraining Manager ────────────────────────────────────────────────────────
@@ -267,7 +255,7 @@ class RetrainManager:
         min_samples   : int = 0,
     ) -> dict:
         """
-        Run retraining pipeline.
+        Run retraining pipeline. Overwrites the saved model for model_type.
 
         Args:
             model_type  : "baseline" or "transformer"
@@ -297,105 +285,40 @@ class RetrainManager:
             result["reason"] = f"Not enough samples ({len(pending)} < {min_samples})"
             return result
 
-        log.info(f"Starting retrain with {len(pending)} feedback samples...")
+        log.info(f"Starting retrain with {len(pending)} new feedback samples...")
         start = time.time()
 
-        # Step 1: Build augmented dataset
-        augmented = self.augmenter.build_augmented_dataset(pending)
-
-        # Step 2: Retrain
         try:
-            from src.data_loader import split_dataset, compute_weights
-            from src import config
+            from src import trainer
 
-            train_df, val_df, test_df = split_dataset(augmented)
-            class_weights = compute_weights(train_df["label"].values)
+            splits, dataset_size = self.augmenter.build_splits(self.store.load_all())
 
             if model_type == "baseline":
-                metrics = self._retrain_baseline(train_df, val_df, test_df, class_weights)
+                y_test, y_pred_prob = trainer.train_baseline(splits)
             else:
-                metrics = self._retrain_transformer(train_df, val_df, test_df, class_weights)
+                y_test, y_pred_prob = trainer.train_transformer(splits)
+            y_pred = (y_pred_prob > 0.5).astype(int)
+            metrics = self._compute_metrics(y_test, y_pred, y_pred_prob)
 
-            # Step 3: Mark feedback as used
             self.store.mark_used([r["id"] for r in pending])
 
             elapsed = time.time() - start
             result.update({
                 "status"        : "success",
                 "samples_used"  : len(pending),
-                "dataset_size"  : len(augmented),
+                "dataset_size"  : dataset_size,
                 "metrics"       : metrics,
                 "elapsed_sec"   : round(elapsed, 1),
             })
-
-            # Save to retrain log
-            self._log_retrain(result)
             log.info(f"Retrain complete in {elapsed:.0f}s — metrics: {metrics}")
 
         except Exception as e:
             result["status"] = "failed"
             result["error"]  = str(e)
-            log.error(f"Retrain failed: {e}")
+            log.exception(f"Retrain failed: {e}")
 
+        self._log_retrain(result)
         return result
-
-    def _retrain_baseline(self, train_df, val_df, test_df, class_weights) -> dict:
-        import tensorflow as tf
-        from src.preprocessor import SpamTokenizer
-        from src.models.baseline_model import build_bilstm_model, get_baseline_callbacks
-        from src import config
-
-        tokenizer = SpamTokenizer()
-        tokenizer.fit(train_df["text"])
-        tokenizer.save()
-
-        X_train = tokenizer.encode(train_df["text"])
-        X_val   = tokenizer.encode(val_df["text"])
-        X_test  = tokenizer.encode(test_df["text"])
-
-        model = build_bilstm_model(vocab_size=tokenizer.vocab_size)
-        callbacks = get_baseline_callbacks(config.BASELINE_MODEL_PATH)
-
-        model.fit(
-            X_train, train_df["label"].values,
-            validation_data=(X_val, val_df["label"].values),
-            batch_size=config.BASELINE["batch_size"],
-            epochs=config.BASELINE["epochs"],
-            class_weight=class_weights,
-            callbacks=callbacks,
-            verbose=0,
-        )
-
-        # Evaluate
-        y_pred_prob = model.predict(X_test, verbose=0).flatten()
-        y_pred = (y_pred_prob > 0.5).astype(int)
-        y_test = test_df["label"].values
-        return self._compute_metrics(y_test, y_pred, y_pred_prob)
-
-    def _retrain_transformer(self, train_df, val_df, test_df, class_weights) -> dict:
-        import tensorflow as tf
-        from src.models.transformer_model import (
-            build_bert_model, build_bert_dataset,
-            get_bert_callbacks, load_bert_tokenizer
-        )
-        from src import config
-
-        hf_tok = load_bert_tokenizer()
-        cfg = config.TRANSFORMER
-
-        train_ds = build_bert_dataset(train_df["text"], train_df["label"], hf_tok, cfg["batch_size"], shuffle=True)
-        val_ds   = build_bert_dataset(val_df["text"],   val_df["label"],   hf_tok, cfg["batch_size"])
-        test_ds  = build_bert_dataset(test_df["text"],  test_df["label"],  hf_tok, cfg["batch_size"])
-
-        model = build_bert_model()
-        model.fit(train_ds, validation_data=val_ds, epochs=cfg["epochs"],
-                  class_weight=class_weights, callbacks=get_bert_callbacks(), verbose=0)
-
-        logits = model.predict(test_ds).logits
-        y_pred_prob = tf.nn.softmax(logits, axis=-1).numpy()[:, 1]
-        y_pred = (y_pred_prob > 0.5).astype(int)
-        y_test = test_df["label"].values
-        return self._compute_metrics(y_test, y_pred, y_pred_prob)
 
     def _compute_metrics(self, y_true, y_pred, y_pred_prob) -> dict:
         from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score, accuracy_score
@@ -410,16 +333,16 @@ class RetrainManager:
     def _log_retrain(self, result: dict):
         history = []
         if RETRAIN_LOG.exists():
-            with open(RETRAIN_LOG) as f:
+            with open(RETRAIN_LOG, encoding="utf-8") as f:
                 history = json.load(f)
         history.append(result)
-        with open(RETRAIN_LOG, "w") as f:
+        with open(RETRAIN_LOG, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
 
     def get_history(self) -> list:
         if not RETRAIN_LOG.exists():
             return []
-        with open(RETRAIN_LOG) as f:
+        with open(RETRAIN_LOG, encoding="utf-8") as f:
             return json.load(f)
 
     def print_status(self):
@@ -446,19 +369,28 @@ class RetrainManager:
         print(f"{'='*55}\n")
 
 
-# ── FastAPI endpoints (add to api_server.py) ──────────────────────────────────
+# ── FastAPI endpoints (mounted by api_server.py) ──────────────────────────────
 
-def get_feedback_router():
+def get_feedback_router(on_feedback=None, on_retrained=None):
     """
-    Returns a FastAPI router with feedback endpoints.
-    Mount this in api_server.py with: app.include_router(get_feedback_router())
+    Returns a FastAPI router with the /feedback endpoints.
+
+    api_server.py mounts it behind API-key auth — these endpoints write
+    training data, so they must never be open.
+
+    Args:
+        on_feedback : called as on_feedback(email_id, "HAM"|"SPAM") after a
+                      correction is stored, so prediction logs can be joined
+        on_retrained: called as on_retrained(model_type) after a successful
+                      retrain, so the server can load the new weights
     """
-    from fastapi import APIRouter
+    from fastapi import APIRouter, HTTPException
     from pydantic import BaseModel
 
     router  = APIRouter(prefix="/feedback", tags=["feedback"])
     store   = FeedbackStore()
     manager = RetrainManager()
+    retrain_lock = threading.Lock()
 
     class FeedbackPayload(BaseModel):
         text            : str
@@ -468,22 +400,26 @@ def get_feedback_router():
         confidence      : float = 0.0
         source          : str = "n8n"
 
-    @router.post("/")
+    label_map = {"HAM": 0, "SPAM": 1, "ham": 0, "spam": 1, "0": 0, "1": 1}
+
+    @router.post("")
     def submit_feedback(body: FeedbackPayload):
-        label_map = {"HAM": 0, "SPAM": 1, "ham": 0, "spam": 1, "0": 0, "1": 1}
         correct   = label_map.get(str(body.correct_label), -1)
         predicted = label_map.get(str(body.predicted_label), -1)
         if correct == -1 or predicted == -1:
-            return {"error": "Invalid label. Use 'HAM' or 'SPAM'."}
+            raise HTTPException(status_code=400, detail="Invalid label. Use 'HAM' or 'SPAM'.")
         record = store.add(body.text, correct, predicted, body.email_id, body.confidence, body.source)
-        # Check if we should auto-retrain
-        should, reason = manager.should_retrain()
+        if on_feedback and body.email_id:
+            on_feedback(body.email_id, "SPAM" if correct else "HAM")
+        # Reported only — retraining is started explicitly via POST /feedback/retrain
+        # (or the CLI), never as a side effect of submitting one correction.
+        due, reason = manager.should_retrain()
         return {
-            "stored"           : True,
-            "record_id"        : record["id"],
-            "was_wrong"        : record["was_wrong"],
-            "retrain_triggered": should,
-            "retrain_reason"   : reason if should else None,
+            "stored"        : True,
+            "record_id"     : record["id"],
+            "was_wrong"     : record["was_wrong"],
+            "retrain_due"   : due,
+            "retrain_reason": reason,
         }
 
     @router.get("/stats")
@@ -492,8 +428,36 @@ def get_feedback_router():
 
     @router.post("/retrain")
     def trigger_retrain(model_type: str = "baseline", force: bool = False):
-        result = manager.retrain(model_type=model_type, force=force)
-        return result
+        """
+        Start a retrain in the background and return immediately — training
+        takes minutes, far longer than any HTTP client will wait. The outcome
+        lands in GET /feedback/history.
+        """
+        if model_type not in ("baseline", "transformer"):
+            raise HTTPException(status_code=400, detail="model_type must be 'baseline' or 'transformer'.")
+        if not force:
+            due, reason = manager.should_retrain()
+            if not due:
+                return {"status": "skipped", "reason": reason}
+        if not retrain_lock.acquire(blocking=False):
+            return {"status": "already_running"}
+
+        def run():
+            try:
+                result = manager.retrain(model_type=model_type, force=True)
+                if result["status"] == "success" and on_retrained:
+                    on_retrained(model_type)
+            except Exception:
+                log.exception("Background retrain crashed")
+            finally:
+                retrain_lock.release()
+
+        threading.Thread(target=run, name="retrain", daemon=True).start()
+        return {
+            "status"    : "started",
+            "model_type": model_type,
+            "detail"    : "Poll GET /feedback/history for the result.",
+        }
 
     @router.get("/history")
     def retrain_history():

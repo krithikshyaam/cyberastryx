@@ -3,11 +3,16 @@ transformers>=5.0.0
 torch
 scikit-learn
 pandas
+pyarrow              # reads data/processed_data_clean.parquet
 numpy
+nltk
 matplotlib
 seaborn
 fastapi
 uvicorn[standard]
-pydantic
+pydantic>=2
 requests
+beautifulsoup4       # link_image_checker.py (imported by api_server.py)
+Pillow
+pytesseract          # image OCR; also needs the Tesseract binary on PATH
 tqdm

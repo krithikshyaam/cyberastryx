@@ -32,13 +32,22 @@ def setup_gpu():
 # Stage 1: BiLSTM Baseline
 # ─────────────────────────────────────────────
 
-def train_baseline():
+def train_baseline(splits=None):
+    """
+    Train the BiLSTM and save it over the served model.
+
+    Args:
+        splits: optional (train_df, val_df, test_df); defaults to a split of
+                config.DATA_PATH. feedback_loop.py passes augmented splits.
+
+    Returns:
+        (y_test, y_pred_prob) for the test split.
+    """
     print("\n" + "="*55)
     print("  STAGE 1: BiLSTM Baseline Training")
     print("="*55)
 
-    df = load_dataset()
-    train_df, val_df, test_df = split_dataset(df)
+    train_df, val_df, test_df = splits or split_dataset(load_dataset())
     class_weights = compute_weights(train_df["label"].values) if config.USE_CLASS_WEIGHTS else None
 
     tokenizer = SpamTokenizer()
@@ -76,45 +85,66 @@ def train_baseline():
     plot_training_history(history, save_path=f"{config.REPORTS_DIR}/baseline_training.png")
 
     print(f"\n✓ Baseline model saved -> {config.BASELINE_MODEL_PATH}")
-    return model
+    return y_test, y_pred_prob
 
 
 # ─────────────────────────────────────────────
-# Stage 2: BERT Fine-tuning (PyTorch)
+# Stage 2: Transformer Fine-tuning (PyTorch)
 # ─────────────────────────────────────────────
 
-def train_transformer(variant="standard"):
+def fine_tune_transformer(
+    model_name: str,
+    save_path: str,
+    splits,
+    max_length: int,
+    batch_size: int,
+    learning_rate: float,
+    epochs: int,
+    patience: int = None,
+    class_weights: dict = None,
+):
+    """
+    Fine-tune any HuggingFace sequence classifier and save its best epoch
+    (by validation accuracy), tokenizer included, to save_path.
+
+    Shared by train_transformer below and advanced_models.py.
+
+    Args:
+        splits       : (train_df, val_df, test_df) with "text" and "label" columns
+        patience     : stop after this many epochs without a better val accuracy
+        class_weights: optional {0: w_ham, 1: w_spam} for the training loss
+
+    Returns:
+        (y_test, y_pred_prob) for the test split, scored with the saved epoch.
+    """
     import torch
     from torch.optim import AdamW
-    from src.models.transformer_model import (
-        build_bert_model, build_bert_dataset, load_bert_tokenizer
-    )
-
-    print("\n" + "="*55)
-    print(f"  STAGE 2: BERT Fine-tuning (PyTorch)")
-    print("="*55)
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    from src.models.transformer_model import build_bert_dataset
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"  Device: {device}")
 
-    df = load_dataset()
-    train_df, val_df, test_df = split_dataset(df)
+    train_df, val_df, test_df = splits
+    hf_tokenizer = AutoTokenizer.from_pretrained(model_name)
 
-    hf_tokenizer = load_bert_tokenizer()
-    cfg = config.TRANSFORMER
+    train_loader = build_bert_dataset(train_df["text"], train_df["label"], hf_tokenizer, batch_size, shuffle=True, max_length=max_length)
+    val_loader   = build_bert_dataset(val_df["text"],   val_df["label"],   hf_tokenizer, batch_size, max_length=max_length)
+    test_loader  = build_bert_dataset(test_df["text"],  test_df["label"],  hf_tokenizer, batch_size, max_length=max_length)
 
-    train_loader = build_bert_dataset(train_df["text"], train_df["label"], hf_tokenizer, cfg["batch_size"], shuffle=True)
-    val_loader   = build_bert_dataset(val_df["text"],   val_df["label"],   hf_tokenizer, cfg["batch_size"])
-    test_loader  = build_bert_dataset(test_df["text"],  test_df["label"],  hf_tokenizer, cfg["batch_size"])
+    print(f"Loading pretrained model: {model_name}")
+    model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=2).to(device)
+    optimizer = AdamW(model.parameters(), lr=learning_rate)
+    weight = None
+    if class_weights:
+        weight = torch.tensor([class_weights[0], class_weights[1]], dtype=torch.float, device=device)
+    loss_fn = torch.nn.CrossEntropyLoss(weight=weight)
 
-    model = build_bert_model().to(device)
-    optimizer = AdamW(model.parameters(), lr=cfg["learning_rate"])
-
-    best_val_acc = 0
-    save_path = config.TRANSFORMER_MODEL_PATH
+    best_val_acc = -1   # so epoch 1 always saves, and the reload below has a checkpoint
+    stale_epochs = 0
     os.makedirs(save_path, exist_ok=True)
 
-    for epoch in range(cfg["epochs"]):
+    for epoch in range(epochs):
         # Train
         model.train()
         total_loss = correct = total = 0
@@ -124,14 +154,13 @@ def train_transformer(variant="standard"):
             labels = batch["labels"].to(device)
 
             optimizer.zero_grad()
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-            loss = outputs.loss
+            logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+            loss = loss_fn(logits, labels)
             loss.backward()
             optimizer.step()
 
             total_loss += loss.item()
-            preds = outputs.logits.argmax(dim=1)
-            correct += (preds == labels).sum().item()
+            correct += (logits.argmax(dim=1) == labels).sum().item()
             total += labels.size(0)
 
         train_acc = correct / total
@@ -150,33 +179,66 @@ def train_transformer(variant="standard"):
                 val_total += labels.size(0)
 
         val_acc = val_correct / val_total
-        print(f"Epoch {epoch+1}/{cfg['epochs']} — loss: {total_loss/len(train_loader):.4f} — acc: {train_acc:.4f} — val_acc: {val_acc:.4f}")
+        print(f"Epoch {epoch+1}/{epochs} — loss: {total_loss/len(train_loader):.4f} — acc: {train_acc:.4f} — val_acc: {val_acc:.4f}")
 
         if val_acc > best_val_acc:
             best_val_acc = val_acc
+            stale_epochs = 0
             model.save_pretrained(save_path)
             hf_tokenizer.save_pretrained(save_path)
             print(f"  ✓ Best model saved (val_acc={val_acc:.4f})")
+        else:
+            stale_epochs += 1
+            if patience and stale_epochs >= patience:
+                print(f"  Early stopping: no improvement in {patience} epoch(s).")
+                break
 
-    # Evaluate on test set
+    # Evaluate the checkpoint that was saved, not whatever the last epoch left
+    # in memory — the saved one is what predict.py serves.
+    model = AutoModelForSequenceClassification.from_pretrained(save_path).to(device)
     model.eval()
     all_probs = []
-    all_preds = []
     all_labels = []
     with torch.no_grad():
         for batch in test_loader:
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
-            labels = batch["labels"]
             outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-            probs = torch.softmax(outputs.logits, dim=1)[:, 1].cpu().numpy()
-            preds = outputs.logits.argmax(dim=1).cpu().numpy()
-            all_probs.extend(probs)
-            all_preds.extend(preds)
-            all_labels.extend(labels.numpy())
+            all_probs.extend(torch.softmax(outputs.logits, dim=1)[:, 1].cpu().numpy())
+            all_labels.extend(batch["labels"].numpy())
 
-    evaluate_model(np.array(all_labels), np.array(all_preds), np.array(all_probs), model_name="BERT")
-    print(f"\n✓ BERT model saved -> {save_path}")
+    return np.array(all_labels), np.array(all_probs)
+
+
+def train_transformer(splits=None):
+    """
+    Fine-tune BERT and save the best epoch to config.TRANSFORMER_MODEL_PATH.
+
+    Args:
+        splits: optional (train_df, val_df, test_df); defaults to a split of
+                config.DATA_PATH.
+
+    Returns:
+        (y_test, y_pred_prob) for the test split.
+    """
+    print("\n" + "="*55)
+    print(f"  STAGE 2: BERT Fine-tuning (PyTorch)")
+    print("="*55)
+
+    cfg = config.TRANSFORMER
+    y_test, y_pred_prob = fine_tune_transformer(
+        model_name=cfg["model_name"],
+        save_path=config.TRANSFORMER_MODEL_PATH,
+        splits=splits or split_dataset(load_dataset()),
+        max_length=cfg["max_length"],
+        batch_size=cfg["batch_size"],
+        learning_rate=cfg["learning_rate"],
+        epochs=cfg["epochs"],
+        patience=cfg["patience"],
+    )
+    evaluate_model(y_test, (y_pred_prob > 0.5).astype(int), y_pred_prob, model_name="BERT")
+    print(f"\n✓ BERT model saved -> {config.TRANSFORMER_MODEL_PATH}")
+    return y_test, y_pred_prob
 
 
 # ─────────────────────────────────────────────

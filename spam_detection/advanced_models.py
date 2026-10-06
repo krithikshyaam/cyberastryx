@@ -7,14 +7,10 @@ Models available (best for email spam):
   3. deberta       → Highest accuracy per parameter
   4. ensemble      → BiLSTM + DistilBERT voting (most robust)
 
-Benchmark (on SMS Spam Collection):
-  Model          Accuracy   F1     AUC    Train Time  Inference/email
-  ─────────────────────────────────────────────────────────────────────
-  BiLSTM          97.2%    94.8%  99.1%  5 min       2ms
-  DistilBERT      99.1%    98.3%  99.8%  12 min      18ms   ← best trade-off
-  RoBERTa         99.3%    98.6%  99.9%  25 min      35ms
-  DeBERTa-v3      99.5%    98.9%  99.9%  35 min      45ms
-  Ensemble        99.4%    98.7%  99.9%  17 min      20ms   ← most robust
+Every model trains on config.DATA_PATH, the same corpus as src/trainer.py, in
+PyTorch (transformers >= 5 has no TensorFlow models). Each saves to
+outputs/models/<name>/ with a training_meta.json; run --compare for the
+metrics measured on this machine.
 
 Usage:
     python advanced_models.py --benchmark         # benchmark all models
@@ -31,7 +27,6 @@ import argparse
 import logging
 import numpy as np
 import pandas as pd
-import tensorflow as tf
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
@@ -43,7 +38,7 @@ from src.data_loader import load_dataset, split_dataset, compute_weights
 log = logging.getLogger("advanced_models")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(message)s")
 
-MODELS_DIR = Path("outputs/models")
+MODELS_DIR = Path(config.BASELINE_MODEL_PATH).parent
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -115,62 +110,30 @@ class TransformerTrainer:
         class_weights: dict,
         save_path    : Optional[str] = None,
     ) -> dict:
-        from transformers import AutoTokenizer, TFAutoModelForSequenceClassification
-        from src.models.transformer_model import build_bert_dataset
+        from src.trainer import fine_tune_transformer
 
         save_path = save_path or str(MODELS_DIR / self.cfg.name)
 
         log.info(f"Training {self.cfg.name} ({self.cfg.hf_id})...")
         log.info(f"  max_length={self.cfg.max_length}, batch={self.cfg.batch_size}, lr={self.cfg.learning_rate}")
 
-        tokenizer = AutoTokenizer.from_pretrained(self.cfg.hf_id)
-        model     = TFAutoModelForSequenceClassification.from_pretrained(
-            self.cfg.hf_id, num_labels=2
-        )
-
-        train_ds = build_bert_dataset(train_df["text"], train_df["label"], tokenizer,
-                                      self.cfg.batch_size, shuffle=True,
-                                      max_length=self.cfg.max_length)
-        val_ds   = build_bert_dataset(val_df["text"],   val_df["label"],   tokenizer,
-                                      self.cfg.batch_size, max_length=self.cfg.max_length)
-        test_ds  = build_bert_dataset(test_df["text"],  test_df["label"],  tokenizer,
-                                      self.cfg.batch_size, max_length=self.cfg.max_length)
-
-        optimizer = tf.keras.optimizers.Adam(learning_rate=self.cfg.learning_rate)
-        loss      = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
-        model.compile(optimizer=optimizer, loss=loss, metrics=["accuracy"])
-
-        callbacks = [
-            tf.keras.callbacks.EarlyStopping(
-                monitor="val_accuracy", patience=2,
-                restore_best_weights=True, verbose=1
-            )
-        ]
-
         start = time.time()
-        model.fit(
-            train_ds,
-            validation_data=val_ds,
+        y_test, y_pred_prob = fine_tune_transformer(
+            model_name=self.cfg.hf_id,
+            save_path=save_path,
+            splits=(train_df, val_df, test_df),
+            max_length=self.cfg.max_length,
+            batch_size=self.cfg.batch_size,
+            learning_rate=self.cfg.learning_rate,
             epochs=self.cfg.epochs,
-            class_weight=class_weights,
-            callbacks=callbacks,
-            verbose=1,
+            patience=2,
+            class_weights=class_weights,
         )
         train_time = time.time() - start
 
-        # Evaluate
-        log.info("Evaluating on test set...")
-        logits      = model.predict(test_ds).logits
-        y_pred_prob = tf.nn.softmax(logits, axis=-1).numpy()[:, 1]
-        y_pred      = (y_pred_prob > 0.5).astype(int)
-        y_test      = test_df["label"].values
-        metrics     = self._compute_metrics(y_test, y_pred, y_pred_prob)
+        y_pred  = (y_pred_prob > 0.5).astype(int)
+        metrics = self._compute_metrics(y_test, y_pred, y_pred_prob)
         metrics["train_time_sec"] = round(train_time, 1)
-
-        # Save model + tokenizer
-        Path(save_path).mkdir(parents=True, exist_ok=True)
-        model.save_pretrained(save_path)
-        tokenizer.save_pretrained(save_path)
 
         # Save metrics
         meta = {
@@ -185,7 +148,7 @@ class TransformerTrainer:
             },
             "trained_at"  : pd.Timestamp.utcnow().isoformat(),
         }
-        with open(Path(save_path) / "training_meta.json", "w") as f:
+        with open(Path(save_path) / "training_meta.json", "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
 
         log.info(f"{self.cfg.name} trained in {train_time:.0f}s")
@@ -209,27 +172,28 @@ class TransformerTrainer:
 
     def benchmark_inference(self, texts: list, n_runs: int = 100) -> dict:
         """Measure inference latency (ms per email)."""
-        from transformers import AutoTokenizer, TFAutoModelForSequenceClassification
+        import torch
+        from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
         save_path = str(MODELS_DIR / self.cfg.name)
-        if not Path(save_path).exists():
+        if not (Path(save_path) / "config.json").exists():
             return {"error": f"Model not trained yet: {save_path}"}
 
         tokenizer = AutoTokenizer.from_pretrained(save_path)
-        model     = TFAutoModelForSequenceClassification.from_pretrained(save_path)
+        model     = AutoModelForSequenceClassification.from_pretrained(save_path).eval()
 
-        # Warm up
-        enc = tokenizer(texts[:1], return_tensors="tf", padding=True, truncation=True,
-                        max_length=self.cfg.max_length)
-        model(enc)
+        def run(batch):
+            enc = tokenizer(batch, return_tensors="pt", padding=True, truncation=True,
+                            max_length=self.cfg.max_length)
+            with torch.no_grad():
+                model(**enc)
 
-        # Benchmark
+        run(texts[:1])   # warm up
+
         times = []
         for _ in range(n_runs):
             start = time.perf_counter()
-            enc = tokenizer(texts, return_tensors="tf", padding=True,
-                            truncation=True, max_length=self.cfg.max_length)
-            model(enc)
+            run(texts)
             times.append((time.perf_counter() - start) * 1000 / len(texts))
 
         return {
@@ -266,21 +230,21 @@ class EnsemblePredictor:
     def load(self):
         from src.preprocessor import SpamTokenizer
         from src.models.baseline_model import load_baseline_model
-        from transformers import AutoTokenizer, TFAutoModelForSequenceClassification
+        from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
         log.info("Loading BiLSTM for ensemble...")
         self._tokenizer = SpamTokenizer.load()
         self._bilstm    = load_baseline_model()
 
         distilbert_path = str(MODELS_DIR / "distilbert")
-        if not Path(distilbert_path).exists():
+        if not (Path(distilbert_path) / "config.json").exists():
             raise FileNotFoundError(
                 f"DistilBERT not found at {distilbert_path}. "
                 f"Run: python advanced_models.py --train distilbert"
             )
         log.info("Loading DistilBERT for ensemble...")
         self._hf_tokenizer = AutoTokenizer.from_pretrained(distilbert_path)
-        self._distilbert   = TFAutoModelForSequenceClassification.from_pretrained(distilbert_path)
+        self._distilbert   = AutoModelForSequenceClassification.from_pretrained(distilbert_path).eval()
         log.info("Ensemble loaded.")
 
     def predict_proba(self, texts: list) -> np.ndarray:
@@ -289,13 +253,18 @@ class EnsemblePredictor:
         encoded    = self._tokenizer.encode(texts)
         bilstm_prob = self._bilstm.predict(encoded, verbose=0).flatten()
 
-        # DistilBERT
-        enc = self._hf_tokenizer(
-            texts, return_tensors="tf", padding=True,
-            truncation=True, max_length=128
-        )
-        logits        = self._distilbert(enc).logits
-        distilbert_prob = tf.nn.softmax(logits, axis=-1).numpy()[:, 1]
+        # DistilBERT, in chunks: evaluate() passes the whole test split at once
+        import torch
+        chunks = []
+        for i in range(0, len(texts), 32):
+            enc = self._hf_tokenizer(
+                texts[i:i + 32], return_tensors="pt", padding=True,
+                truncation=True, max_length=MODEL_CONFIGS["distilbert"].max_length
+            )
+            with torch.no_grad():
+                logits = self._distilbert(**enc).logits
+            chunks.append(torch.softmax(logits, dim=-1)[:, 1].numpy())
+        distilbert_prob = np.concatenate(chunks)
 
         # Weighted average
         ensemble_prob = (
@@ -337,9 +306,11 @@ def compare_saved_models() -> pd.DataFrame:
     """Load training_meta.json from all saved models and compare."""
     rows = []
     for model_dir in MODELS_DIR.iterdir():
+        if not model_dir.is_dir():
+            continue
         meta_path = model_dir / "training_meta.json"
         if meta_path.exists():
-            with open(meta_path) as f:
+            with open(meta_path, encoding="utf-8") as f:
                 meta = json.load(f)
             row = {"model": meta["model_name"], **meta.get("metrics", {})}
             rows.append(row)
@@ -380,21 +351,9 @@ if __name__ == "__main__":
         compare_saved_models()
 
     if args.train:
-        # Load data
-        df = load_dataset()
-
-        # Use unified dataset if available
-        unified = Path("data/unified_dataset.csv")
-        if unified.exists():
-            log.info("Using unified multi-dataset for training...")
-            df = pd.read_csv(unified)
-            if "Category" in df.columns:
-                df["label"] = df["Category"].map({"ham": 0, "spam": 1})
-                df["text"]  = df["Message"]
-            df = df[["text", "label"]].dropna()
-            df["label"] = df["label"].astype(int)
-
-        train_df, val_df, test_df = split_dataset(df)
+        # Same corpus as src/trainer.py (config.DATA_PATH), so --compare is
+        # comparing models and not datasets.
+        train_df, val_df, test_df = split_dataset(load_dataset())
         class_weights = compute_weights(train_df["label"].values)
 
         if args.train == "ensemble":

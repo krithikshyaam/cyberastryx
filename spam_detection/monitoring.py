@@ -21,6 +21,7 @@ import json
 import time
 import argparse
 import logging
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -31,7 +32,7 @@ import numpy as np
 log = logging.getLogger("monitoring")
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
-LOG_DIR       = Path("outputs/monitoring")
+LOG_DIR       = Path(__file__).resolve().parent / "outputs" / "monitoring"
 PRED_LOG      = LOG_DIR / "predictions.jsonl"
 DAILY_LOG     = LOG_DIR / "daily_stats.json"
 DASHBOARD_HTML= LOG_DIR / "dashboard.html"
@@ -41,11 +42,13 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # ── Prediction Logger ─────────────────────────────────────────────────────────
 
+# The API logs from FastAPI's threadpool, and update_correct_label rewrites the
+# whole file — an append landing mid-rewrite would be lost without this lock.
+_log_lock = threading.Lock()
+
+
 class PredictionLogger:
-    """
-    Logs every API prediction to a JSONL file.
-    Thread-safe via file append (each write is atomic on most OS).
-    """
+    """Logs every API prediction to a JSONL file."""
 
     def __init__(self, path: Path = PRED_LOG):
         self.path = path
@@ -73,7 +76,7 @@ class PredictionLogger:
             "correct_label": correct_label,
             "was_correct"  : (correct_label == label) if correct_label else None,
         }
-        with open(self.path, "a") as f:
+        with _log_lock, open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
 
     def load(self, days: int = None) -> pd.DataFrame:
@@ -107,27 +110,29 @@ class PredictionLogger:
         """Update a prediction record with the ground truth label (from feedback)."""
         records = []
         updated = 0
-        if not self.path.exists():
-            return
-        with open(self.path) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                    if r.get("email_id") == email_id:
-                        r["correct_label"] = correct_label
-                        r["was_correct"]   = (correct_label == r["label"])
-                        updated += 1
-                    records.append(r)
-                except json.JSONDecodeError:
-                    pass
-        with open(self.path, "w") as f:
-            for r in records:
-                f.write(json.dumps(r) + "\n")
-        if updated:
-            log.info(f"Updated {updated} record(s) for email_id={email_id}")
+        with _log_lock:
+            if not self.path.exists():
+                return
+            with open(self.path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                        if r.get("email_id") == email_id:
+                            r["correct_label"] = correct_label
+                            r["was_correct"]   = (correct_label == r["label"])
+                            updated += 1
+                        records.append(r)
+                    except json.JSONDecodeError:
+                        pass
+            if not updated:
+                return
+            with open(self.path, "w", encoding="utf-8") as f:
+                for r in records:
+                    f.write(json.dumps(r) + "\n")
+        log.info(f"Updated {updated} record(s) for email_id={email_id}")
 
 
 # ── Stats Computer ────────────────────────────────────────────────────────────

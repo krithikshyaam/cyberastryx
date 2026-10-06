@@ -8,66 +8,47 @@ Usage:
     python generate_key.py --revoke sk-spam-... # revoke a key
 """
 
-import json
-import uuid
 import argparse
-from datetime import datetime
+import sys
 
-API_KEYS_FILE = "api_keys.json"
-
-
-def load_keys():
-    try:
-        with open(API_KEYS_FILE) as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {}
-
-
-def save_keys(keys):
-    with open(API_KEYS_FILE, "w") as f:
-        json.dump(keys, f, indent=2)
-
-
-def generate_key(name: str) -> str:
-    keys = load_keys()
-    key = "sk-spam-" + uuid.uuid4().hex[:32]
-    keys[key] = {
-        "name"    : name,
-        "created" : datetime.utcnow().isoformat() + "Z",
-        "requests": 0,
-        "active"  : True,
-    }
-    save_keys(keys)
-    return key
+from key_store import (
+    API_KEYS_FILE, load_api_keys, generate_api_key, revoke_api_key, is_active,
+    load_usage, request_count,
+)
 
 
 def list_keys():
-    keys = load_keys()
+    keys = load_api_keys()
     if not keys:
         print("No API keys found.")
         return
-    print(f"\n{'─'*70}")
-    print(f"{'Name':<20} {'Key (preview)':<30} {'Created':<25} {'Requests'}")
-    print(f"{'─'*70}")
+    print(f"\n{'─'*78}")
+    print(f"{'Name':<20} {'Key (preview)':<30} {'Created':<20} {'Requests':<9} Active")
+    print(f"{'─'*78}")
+    usage = load_usage()
     for k, v in keys.items():
         preview = k[:20] + "..."
-        print(f"{v['name']:<20} {preview:<30} {v['created'][:19]:<25} {v['requests']}")
-    print(f"{'─'*70}\n")
+        print(
+            f"{v.get('name', ''):<20} {preview:<30} {str(v.get('created', ''))[:19]:<20} "
+            f"{request_count(k, v, usage):<9} {'yes' if is_active(v) else 'no'}"
+        )
+    print(f"{'─'*78}\n")
 
 
 def revoke_key(key: str):
-    keys = load_keys()
-    if key in keys:
-        name = keys[key]["name"]
-        del keys[key]
-        save_keys(keys)
-        print(f"Revoked key for '{name}': {key[:20]}...")
+    name = revoke_api_key(key)
+    if name is None:
+        print(f"Key not found: {key[:20]}...")
     else:
-        print(f"Key not found: {key}")
+        print(f"Revoked key for '{name}': {key[:20]}...")
 
 
 if __name__ == "__main__":
+    # The banner uses box-drawing characters; on Windows with output piped or
+    # redirected, stdout is cp1252 and printing them raised after the key had
+    # already been saved. Degrade them rather than crash (see src/__init__.py).
+    sys.stdout.reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(description="Manage API keys for Spam Detection API")
     parser.add_argument("--name",   default="default", help="Name for the new key")
     parser.add_argument("--list",   action="store_true", help="List all keys")
@@ -81,7 +62,7 @@ if __name__ == "__main__":
         revoke_key(args.revoke)
 
     else:
-        key = generate_key(args.name)
+        key = generate_api_key(args.name)
         port = 8000
 
         print(f"""

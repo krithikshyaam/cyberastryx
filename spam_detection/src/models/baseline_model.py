@@ -7,6 +7,7 @@ Architecture:
 Fast to train, strong baseline (~97% accuracy on clean datasets).
 """
 
+import os
 import tensorflow as tf
 from tensorflow.keras import layers, models, optimizers
 from src import config
@@ -90,7 +91,7 @@ def get_baseline_callbacks(model_path: str = config.BASELINE_MODEL_PATH):
             verbose=1
         ),
         tf.keras.callbacks.TensorBoard(
-            log_dir="outputs/logs/baseline",
+            log_dir=os.path.join(config.LOGS_DIR, "baseline"),
             histogram_freq=1
         ),
     ]

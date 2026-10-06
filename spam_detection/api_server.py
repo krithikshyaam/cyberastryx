@@ -4,8 +4,17 @@ api_server.py - OpenAI-compatible REST API for your spam detection model.
 Exposes:
   POST /v1/chat/completions   ← n8n "OpenAI Chat Model" node points here
   POST /v1/classify           ← direct classification endpoint
+  POST /v1/classify-batch     ← many texts in one call (browser extension)
+  POST /v1/check-link         ← URL heuristics (site demo panel)
+  POST /v1/check-image        ← image heuristics + OCR (site demo panel)
+  POST /feedback              ← submit a correction   (see feedback_loop.py)
+  GET  /feedback/stats|history, POST /feedback/retrain
   GET  /v1/models             ← model listing (required by OpenAI-compatible clients)
+  GET  /v1/keys               ← masked key listing
   GET  /health                ← health check
+
+Every classification is logged to outputs/monitoring/predictions.jsonl for
+monitoring.py.
 
 n8n Configuration:
   - Credential type : "OpenAI API"
@@ -25,16 +34,14 @@ import uuid
 import time
 import argparse
 import logging
-import threading
 from datetime import datetime
 from typing import Optional
 
 # ── FastAPI ──────────────────────────────────────────────────────────────────
-from fastapi import FastAPI, HTTPException, Depends, Request
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import uvicorn
 
 # ── Project imports ──────────────────────────────────────────────────────────
@@ -42,6 +49,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src import config
 from src.predict import SpamPredictor
 from link_image_checker import LinkImageChecker
+from key_store import (
+    API_KEYS_FILE, load_api_keys, is_active, generate_api_key,
+    load_usage, record_request, request_count,
+)
+from feedback_loop import get_feedback_router
+from monitoring import PredictionLogger
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -51,78 +64,28 @@ logging.basicConfig(
 )
 log = logging.getLogger("spam-api")
 
-# ── API Key store ─────────────────────────────────────────────────────────────
-API_KEYS_FILE = "api_keys.json"
-
-# Every authenticated request bumps a usage counter, and FastAPI runs the auth
-# dependency in a threadpool — so the read-modify-write below has to be held
-# under a lock, or concurrent requests read the file mid-write.
-_keys_lock = threading.RLock()
-
-def load_api_keys() -> dict:
-    if os.path.exists(API_KEYS_FILE):
-        with open(API_KEYS_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    return {}
-
-def save_api_keys(keys: dict):
-    # Write to a sibling temp file and swap it in, so the key store is never
-    # observed truncated and a crash mid-write can't destroy it.
-    tmp_path = API_KEYS_FILE + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(keys, f, indent=2)
-    # On Windows the swap fails if anything else has the file open even for a
-    # moment — OneDrive sync, an editor tab, antivirus. That contention is
-    # transient, so retry briefly rather than failing the request.
-    for attempt in range(10):
-        try:
-            os.replace(tmp_path, API_KEYS_FILE)
-            return
-        except PermissionError:
-            if attempt == 9:
-                log.warning(f"Could not update {API_KEYS_FILE}; usage count not saved.")
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-                return
-            time.sleep(0.02)
-
-def generate_api_key(name: str = "default") -> str:
-    """Generate and persist a new API key."""
-    with _keys_lock:
-        keys = load_api_keys()
-        new_key = "sk-spam-" + uuid.uuid4().hex[:32]
-        keys[new_key] = {
-            "name": name,
-            "created": datetime.utcnow().isoformat(),
-            "requests": 0,
-        }
-        save_api_keys(keys)
-    log.info(f"Generated API key for '{name}': {new_key}")
-    return new_key
-
 # ── Auth dependency ───────────────────────────────────────────────────────────
 bearer_scheme = HTTPBearer(auto_error=False)
 
 def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
-    with _keys_lock:
-        try:
-            keys = load_api_keys()
-        except (json.JSONDecodeError, OSError) as e:
-            # Never fall through to dev mode here: an unreadable key store must
-            # not silently turn into open access.
-            log.error(f"Cannot read {API_KEYS_FILE}: {e}")
-            raise HTTPException(status_code=503, detail="API key store unreadable.")
-        if not keys:
-            # No keys configured → open access (dev mode)
-            return "dev"
-        if credentials is None or credentials.credentials not in keys:
-            raise HTTPException(status_code=401, detail="Invalid or missing API key.")
-        # Track usage
-        keys[credentials.credentials]["requests"] += 1
-        save_api_keys(keys)
-        return credentials.credentials
+    try:
+        keys = load_api_keys()
+    except (json.JSONDecodeError, OSError) as e:
+        # Never fall through to dev mode here: an unreadable key store must
+        # not silently turn into open access.
+        log.error(f"Cannot read {API_KEYS_FILE}: {e}")
+        raise HTTPException(status_code=503, detail="API key store unreadable.")
+    if not keys:
+        # No keys configured → open access (dev mode)
+        return "dev"
+    if (
+        credentials is None
+        or credentials.credentials not in keys
+        or not is_active(keys[credentials.credentials])
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+    record_request(credentials.credentials)
+    return credentials.credentials
 
 # ── Pydantic schemas ──────────────────────────────────────────────────────────
 
@@ -139,7 +102,15 @@ class ChatCompletionRequest(BaseModel):
 
 class ClassifyRequest(BaseModel):
     text: str
-    threshold: Optional[float] = 0.5
+    threshold: float = Field(0.5, ge=0, le=1)   # spam_prob at or above this is SPAM
+    email_id: str = ""      # optional; lets POST /feedback update the prediction log
+
+# Upper bound per call — the extension sends at most 40 rows at a time.
+MAX_BATCH = 256
+
+class ClassifyBatchRequest(BaseModel):
+    texts: list[str] = Field(max_length=MAX_BATCH)
+    threshold: float = Field(0.5, ge=0, le=1)
 
 class CheckLinkRequest(BaseModel):
     url: str
@@ -161,10 +132,62 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Global predictor (loaded once at startup)
+# Global predictor (loaded once at startup, swapped after a feedback retrain)
 predictor: Optional[SpamPredictor] = None
 link_checker: Optional[LinkImageChecker] = None
 MODEL_TYPE = "baseline"   # overridden by --model arg
+prediction_logger = PredictionLogger()
+
+
+def _require_predictor() -> SpamPredictor:
+    # Read the global once, so a hot-swap mid-request can't split one request
+    # across two models.
+    current = predictor
+    if current is None:
+        raise HTTPException(status_code=503, detail="Model not loaded yet.")
+    return current
+
+
+def _log_predictions(texts: list, results: list, elapsed_ms: float, email_ids: list = None):
+    """Record predictions for monitoring.py. Never fails the request."""
+    per_item_ms = elapsed_ms / max(len(texts), 1)
+    for i, (text, r) in enumerate(zip(texts, results)):
+        try:
+            prediction_logger.log(
+                text=text,
+                spam_prob=r["spam_prob"],
+                label=r["label"],
+                confidence=r["confidence"],
+                model_type=MODEL_TYPE,
+                response_ms=per_item_ms,
+                email_id=(email_ids[i] if email_ids else ""),
+            )
+        except OSError as e:
+            log.warning(f"Could not write prediction log: {e}")
+            return
+
+
+def _reload_predictor(model_type: str):
+    """Called by the feedback router once a background retrain succeeds."""
+    global predictor
+    if model_type != MODEL_TYPE:
+        log.info(f"Retrained {model_type}, but serving {MODEL_TYPE}; nothing to reload.")
+        return
+    try:
+        predictor = SpamPredictor(model_type=MODEL_TYPE)
+        log.info("Retrained model loaded; now serving the new weights.")
+    except Exception as e:
+        log.error(f"Retrained model failed to load; still serving the old one: {e}")
+
+
+# Feedback writes training data, so every route in it requires a valid key.
+app.include_router(
+    get_feedback_router(
+        on_feedback=prediction_logger.update_correct_label,
+        on_retrained=_reload_predictor,
+    ),
+    dependencies=[Depends(verify_api_key)],
+)
 
 
 @app.on_event("startup")
@@ -211,7 +234,7 @@ def list_models(api_key: str = Depends(verify_api_key)):
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(
+def chat_completions(
     body: ChatCompletionRequest,
     api_key: str = Depends(verify_api_key),
 ):
@@ -231,8 +254,7 @@ async def chat_completions(
             "action": "move_to_spam" | "keep_in_inbox"
         }
     """
-    if predictor is None:
-        raise HTTPException(status_code=503, detail="Model not loaded yet.")
+    model = _require_predictor()
 
     # Extract the email text from the last user message
     user_messages = [m for m in body.messages if m.role == "user"]
@@ -243,7 +265,9 @@ async def chat_completions(
     log.info(f"Classifying [{len(email_text)} chars]: {email_text[:80]}...")
 
     # Classify
-    result = predictor.predict(email_text)
+    start = time.perf_counter()
+    result = model.predict(email_text)
+    _log_predictions([email_text], [result], (time.perf_counter() - start) * 1000)
     result["action"] = "move_to_spam" if result["label"] == "SPAM" else "keep_in_inbox"
     result["model"]  = MODEL_TYPE
 
@@ -282,12 +306,35 @@ def classify(
     Direct classification endpoint (simpler than chat/completions).
     Use this if you switch to an HTTP Request node in n8n.
     """
-    if predictor is None:
-        raise HTTPException(status_code=503, detail="Model not loaded yet.")
+    model = _require_predictor()
 
-    result = predictor.predict(body.text)
+    start = time.perf_counter()
+    result = model.predict(body.text, body.threshold)
+    _log_predictions([body.text], [result], (time.perf_counter() - start) * 1000, [body.email_id])
     result["action"] = "move_to_spam" if result["label"] == "SPAM" else "keep_in_inbox"
     return result
+
+
+@app.post("/v1/classify-batch")
+def classify_batch(
+    body: ClassifyBatchRequest,
+    api_key: str = Depends(verify_api_key),
+):
+    """
+    Classify several texts in one model call. Used by the browser extension,
+    which scores a whole page of Gmail rows at once.
+
+    Returns {"results": [...]} with one /v1/classify-shaped result per text,
+    in input order.
+    """
+    model = _require_predictor()
+
+    start = time.perf_counter()
+    results = model.predict_batch(body.texts, body.threshold)
+    _log_predictions(body.texts, results, (time.perf_counter() - start) * 1000)
+    for r in results:
+        r["action"] = "move_to_spam" if r["label"] == "SPAM" else "keep_in_inbox"
+    return {"results": results}
 
 
 @app.post("/v1/check-link")
@@ -347,11 +394,12 @@ def list_keys(api_key: str = Depends(verify_api_key)):
     this endpoint let any page the user visited read the key store outright.
     """
     keys = load_api_keys()
+    usage = load_usage()
     return {
         f"{k[:12]}...{k[-4:]}": {
             "name"    : v.get("name"),
             "created" : v.get("created"),
-            "requests": v.get("requests"),
+            "requests": request_count(k, v, usage),
             "active"  : v.get("active", True),
         }
         for k, v in keys.items()

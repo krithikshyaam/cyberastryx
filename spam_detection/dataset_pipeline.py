@@ -32,9 +32,12 @@ from tqdm import tqdm
 from typing import Optional
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
-RAW_DIR     = Path("data/raw")
-UNIFIED_CSV = Path("data/processed_data_clean.csv")
-STATS_FILE  = Path("data/dataset_stats.json")
+DATA_DIR    = Path(__file__).resolve().parent / "data"
+RAW_DIR     = DATA_DIR / "raw"
+# The merge output. Deliberately not processed_data_clean.*: that is the
+# training corpus (and load_processed_email's input), and must not be clobbered.
+UNIFIED_CSV = DATA_DIR / "unified_dataset.csv"
+STATS_FILE  = DATA_DIR / "dataset_stats.json"
 
 RAW_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -64,7 +67,7 @@ def download_file(url: str, dest: Path, desc: str = "") -> bool:
 
 # ── Dataset 1: SMS Spam Collection (already have it) ─────────────────────────
 
-def load_sms_spam(path: str = "data/spam.csv") -> pd.DataFrame:
+def load_sms_spam(path: str = str(DATA_DIR / "spam.csv")) -> pd.DataFrame:
     print("\n[1/4] Loading SMS Spam Collection...")
     df = pd.read_csv(path)
     df = df.rename(columns={"Message": "text", "Category": "label_str"})
@@ -74,7 +77,7 @@ def load_sms_spam(path: str = "data/spam.csv") -> pd.DataFrame:
     print(f"  Loaded: {len(df):,} messages (spam: {df.label.sum():,})")
     return df
 
-def load_processed_email(path: str = "data/processed_data_clean.csv") -> pd.DataFrame:
+def load_processed_email(path: str = str(DATA_DIR / "processed_data_clean.csv")) -> pd.DataFrame:
     """Load the cleaned Enron/TREC email dataset."""
     print("\n[2/4] Loading processed email dataset...")
     df = pd.read_csv(path, usecols=["label", "full_text"])
@@ -337,7 +340,7 @@ def clean_for_merge(text: str, max_len: int = 2000) -> str:
 
 
 def merge_datasets(
-    sms_path: str = "data/spam.csv",
+    sms_path: str = str(DATA_DIR / "spam.csv"),
     output_path: str = str(UNIFIED_CSV),
     max_enron: int = 15000,
 ) -> pd.DataFrame:

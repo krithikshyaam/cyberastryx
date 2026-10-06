@@ -5,11 +5,15 @@ Usage:
     python evaluate_classifier_api.py --input emails.csv --api-key sk-spam-...
 
 CSV columns required: subject, from, snippet, true_label (1 = spam, 0 = legit).
+Optional: gmail_category (e.g. "CATEGORY_PERSONAL"; empty when Gmail assigned none).
+
+Reports two sets of metrics: the model's raw label, and the decision the n8n
+workflow actually acts on (the rule in its "If" node, mirrored by the browser
+extension). The second is the one that matters for auto-archiving.
 """
 
 import argparse
 import os
-import re
 import sys
 
 import matplotlib.pyplot as plt
@@ -19,17 +23,25 @@ import seaborn as sns
 from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
 from tqdm import tqdm
 
-DOWNGRADE_SENDER_PATTERN = re.compile(
-    r"no-?reply|noreply|notifications?@|updates?@|hello@|info@", re.IGNORECASE
-)
-DOWNGRADE_PROB_THRESHOLD = 0.99
+# The n8n "If" node's bars. Keep in sync with gmail_spam_detection_workflow.json
+# and the defaults in extension/content.js.
+MIN_CONFIDENCE = 0.85
+CATEGORISED_MIN_SPAM_PROB = 0.99
+SNIPPET_MAX = 2000
+
+
+def _field(row: pd.Series, name: str) -> str:
+    value = row.get(name, "")
+    return "" if pd.isna(value) else str(value)
 
 
 def build_email_text(row: pd.Series) -> str:
-    subject = str(row.get("subject", "") or "")
-    sender = str(row.get("from", "") or "")
-    snippet = str(row.get("snippet", "") or "")
-    return f"Subject: {subject}\nFrom: {sender}\n\n{snippet}"
+    # Same string the n8n Edit Fields node builds, double quotes swapped for
+    # apostrophes included, so the API scores what production would.
+    subject = _field(row, "subject").replace('"', "'")
+    sender = _field(row, "from").replace('"', "'")
+    snippet = _field(row, "snippet").replace('"', "'")[:SNIPPET_MAX]
+    return f"Subject: {subject} From: {sender} {snippet}"
 
 
 def classify_email(session: requests.Session, url: str, api_key: str, text: str, timeout: float):
@@ -67,17 +79,23 @@ def classify_dataframe(df: pd.DataFrame, url: str, api_key: str, timeout: float)
     return df
 
 
-def apply_sender_downgrade_rule(df: pd.DataFrame) -> pd.DataFrame:
-    def downgrade(row):
+def apply_workflow_rule(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    SPAM only if the model says SPAM with confidence >= 0.85 and, for anything
+    Gmail has put in a category, spam_prob >= 0.99 — the n8n If node's rule.
+    """
+    def decide(row):
         if row["pred_label"] != "SPAM":
             return row["pred_label"]
-        sender = str(row.get("from", "") or "")
-        if row["spam_prob"] < DOWNGRADE_PROB_THRESHOLD and DOWNGRADE_SENDER_PATTERN.search(sender):
+        categorised = bool(_field(row, "gmail_category").strip())
+        if row["confidence"] < MIN_CONFIDENCE:
             return "HAM"
-        return row["pred_label"]
+        if categorised and row["spam_prob"] < CATEGORISED_MIN_SPAM_PROB:
+            return "HAM"
+        return "SPAM"
 
     df = df.copy()
-    df["pred_label_adjusted"] = df.apply(downgrade, axis=1)
+    df["pred_label_adjusted"] = df.apply(decide, axis=1)
     return df
 
 
@@ -108,20 +126,20 @@ def write_markdown_report(metrics_baseline, metrics_adjusted, n_total, n_scored,
         "",
         "## Metrics",
         "",
-        "| Metric | Baseline | Adjusted (sender downgrade rule) |",
+        "| Metric | Raw model label | Workflow rule (n8n If node) |",
         "|---|---|---|",
         f"| Precision | {metrics_baseline['precision']:.4f} | {metrics_adjusted['precision']:.4f} |",
         f"| Recall | {metrics_baseline['recall']:.4f} | {metrics_adjusted['recall']:.4f} |",
         f"| F1 | {metrics_baseline['f1']:.4f} | {metrics_adjusted['f1']:.4f} |",
         "",
-        "## Confusion Matrix — Baseline",
+        "## Confusion Matrix — Raw model label",
         "",
         "| | Predicted HAM | Predicted SPAM |",
         "|---|---|---|",
         f"| True HAM | {tn_b} | {fp_b} |",
         f"| True SPAM | {fn_b} | {tp_b} |",
         "",
-        "## Confusion Matrix — Adjusted",
+        "## Confusion Matrix — Workflow rule",
         "",
         "| | Predicted HAM | Predicted SPAM |",
         "|---|---|---|",
@@ -137,7 +155,7 @@ def write_markdown_report(metrics_baseline, metrics_adjusted, n_total, n_scored,
 def plot_confusion_matrices(cm_baseline, cm_adjusted, out_path):
     fig, axes = plt.subplots(1, 2, figsize=(10, 4.5))
     for ax, cm, title in zip(
-        axes, [cm_baseline, cm_adjusted], ["Baseline", "Adjusted (sender downgrade rule)"]
+        axes, [cm_baseline, cm_adjusted], ["Raw model label", "Workflow rule (n8n If node)"]
     ):
         sns.heatmap(
             cm,
@@ -174,9 +192,12 @@ def main():
     missing = required_cols - set(df.columns)
     if missing:
         sys.exit(f"CSV is missing required columns: {sorted(missing)}")
+    if "gmail_category" not in df.columns:
+        print("Warning: no gmail_category column; the workflow rule will treat every "
+              "email as uncategorised, which production almost never sees.")
 
     df = classify_dataframe(df, args.url, args.api_key, args.timeout)
-    df = apply_sender_downgrade_rule(df)
+    df = apply_workflow_rule(df)
 
     scored = df[df["api_error"].isna()].copy()
     n_errors = len(df) - len(scored)
@@ -195,8 +216,8 @@ def main():
     )
 
     print(f"Scored {len(scored)}/{len(df)} emails ({n_errors} API errors excluded).")
-    print(f"Baseline  -> precision={metrics_baseline['precision']:.4f} recall={metrics_baseline['recall']:.4f} f1={metrics_baseline['f1']:.4f}")
-    print(f"Adjusted  -> precision={metrics_adjusted['precision']:.4f} recall={metrics_adjusted['recall']:.4f} f1={metrics_adjusted['f1']:.4f}")
+    print(f"Raw label -> precision={metrics_baseline['precision']:.4f} recall={metrics_baseline['recall']:.4f} f1={metrics_baseline['f1']:.4f}")
+    print(f"Workflow  -> precision={metrics_adjusted['precision']:.4f} recall={metrics_adjusted['recall']:.4f} f1={metrics_adjusted['f1']:.4f}")
     print(f"Report written to {md_path}")
     print(f"Confusion matrix plot written to {png_path}")
 

@@ -9,7 +9,7 @@ spam_detection/
 ├── README.md
 ├── requirements.txt
 ├── data/
-│   └── your_dataset.csv        ← Place your dataset here
+│   └── processed_data_clean.parquet ← training corpus (58,868 emails)
 ├── src/
 │   ├── config.py               ← All hyperparameters & paths
 │   ├── data_loader.py          ← Load & preprocess your dataset
@@ -34,38 +34,35 @@ spam_detection/
 pip install -r requirements.txt
 ```
 
-### 2. Prepare your dataset
-Place your CSV in `data/`. Expected format:
-```
-text,label
-"You won a free prize!",1
-"Meeting at 3pm tomorrow",0
-```
-Update `src/config.py` with your column names if different.
+### 2. Dataset
+Training reads `config.DATA_PATH`, which points at
+`data/processed_data_clean.parquet`: 58,868 Enron/TREC emails, ~58.6% spam.
+To train on something else, point `DATA_PATH` at your own CSV or parquet file.
 
 ### 3. Run Stage 1 — Baseline (BiLSTM)
+Run everything from `spam_detection/` as a module (`python -m ...`); the code
+imports `src.*`, so `python src/trainer.py` fails with `No module named 'src'`.
 ```bash
-python src/trainer.py --model baseline
+python -m src.trainer --model baseline
 ```
 
 ### 4. Run Stage 2 — Transformer (BERT fine-tuning)
 ```bash
-python src/trainer.py --model transformer
+python -m src.trainer --model transformer
 ```
 
 ### 5. Predict on new emails
 ```bash
-python src/predict.py --model baseline --text "Congratulations! You've won $1000!"
-python src/predict.py --model transformer --text "Hi, can we schedule a call tomorrow?"
+python -m src.predict --model baseline --text "Congratulations! You've won $1000!"
+python -m src.predict --model transformer --text "Hi, can we schedule a call tomorrow?"
 ```
 
 ## Dataset Format
 
-Your CSV must have at minimum:
-- A **text column** (email body/subject) — default: `text`
-- A **label column** (0 = ham, 1 = spam) — default: `label`
-
-Update `config.py` → `TEXT_COL` and `LABEL_COL` to match your column names.
+`src/data_loader.py` accepts any of these column layouts (0 = ham, 1 = spam):
+- `full_text` + `label` (the shipped parquet)
+- `text` + `label` (e.g. `data/unified_dataset.csv` from `dataset_pipeline.py --merge`)
+- `config.TEXT_COL` + `config.LABEL_COL`, where string labels such as `ham`/`spam` are mapped to 0/1
 
 ## Model Stages
 

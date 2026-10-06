@@ -1,11 +1,9 @@
 """
-transformer_model.py - Stage 2: BERT fine-tuned spam classifier.
+transformer_model.py - Stage 2: dataset plumbing for transformer fine-tuning.
+The training loop itself is src/trainer.py:fine_tune_transformer.
 Fixed for transformers >= 5.0 (PyTorch only, TF support was dropped)
 """
 
-import os
-import numpy as np
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
 from torch.utils.data import Dataset, DataLoader
 import torch
 from src import config
@@ -36,26 +34,3 @@ class SpamDataset(Dataset):
 def build_bert_dataset(texts, labels, tokenizer, batch_size, shuffle=False, max_length=None):
     dataset = SpamDataset(texts, labels, tokenizer, max_length)
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
-
-
-def build_bert_model():
-    cfg = config.TRANSFORMER
-    print(f"Loading pretrained model: {cfg['model_name']}")
-    model = AutoModelForSequenceClassification.from_pretrained(
-        cfg["model_name"], num_labels=2
-    )
-    print("BERT model ready.")
-    return model
-
-
-def build_custom_bert_model():
-    return build_bert_model()
-
-
-def get_bert_callbacks(model_path=None):
-    return []
-
-
-def load_bert_tokenizer(model_name=None):
-    name = model_name or config.TRANSFORMER["model_name"]
-    return AutoTokenizer.from_pretrained(name)
