@@ -64,16 +64,18 @@ This is the single most common reason a first attempt at this extension fails.
 
 **The text format is load-bearing.** The extension builds
 `Subject: <s> From: <f> <snippet[:2000]>`, matching the n8n Edit Fields node
-byte for byte, because that is the shape the corpus was augmented into. A
-different string is a different email as far as the model is concerned.
+byte for byte, so the extension and the workflow score the same input for the
+same email. A different string is a different email as far as the model is
+concerned.
 
 **Verdicts are cached by thread id.** Gmail recycles DOM nodes on every scroll
 and label change, so without the cache a `MutationObserver` fires hundreds of
 duplicate requests a minute.
 
-**Batch first, sequential as fallback.** The extension prefers
-`/v1/classify-batch` and drops back to per-email `/v1/classify` if the server
-returns 404, so it still works against an older checkout.
+**Batch first, sequential as fallback.** The extension sends each page of rows
+to `/v1/classify-batch` in one call, and drops back to per-email `/v1/classify`
+if the server returns 404, so it still works against a checkout that predates
+the batch endpoint.
 
 ## Tuning
 

@@ -5,9 +5,9 @@
  * mail, and both are easy to get wrong:
  *
  * 1. The text format. The Edit Fields node in gmail_spam_detection_workflow
- *    sends "Subject: <s> From: <f> <snippet>", and build_email_augmentation.py
- *    trains on that exact shape. Send a different string and the model scores
- *    a different email.
+ *    sends "Subject: <s> From: <f> <snippet>". Building the identical string
+ *    here means both paths hand the model the same input for the same email;
+ *    any other shape and the model is scoring a different email.
  *
  * 2. The decision rule. The If node is not "label === SPAM" — it is
  *    confidence >= 0.85 AND, for anything Gmail has categorised, spam_prob

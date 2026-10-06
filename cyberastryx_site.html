@@ -81,6 +81,7 @@ h2 span{color:var(--red-lt)}
 .email-card.is-spam{border-left:3px solid var(--red)}
 .email-card.is-clean{border-left:3px solid var(--green)}
 .email-card.is-susp{border-left:3px solid var(--yellow)}
+.email-card.is-unk{border-left:3px solid var(--faint)}
 .card-dot{width:10px;height:10px;border-radius:50%;flex-shrink:0;margin-top:3px}
 .dot-spam{background:var(--red-lt);box-shadow:0 0 6px rgba(255,93,108,0.5)}
 .dot-clean{background:var(--green);box-shadow:0 0 6px rgba(61,220,132,0.4)}
@@ -241,7 +242,7 @@ footer{border-top:1px solid var(--border);padding:28px 5%;display:flex;align-ite
         Scan Inbox
       </button>
       <div class="setup-note">
-        Import <code>cyberastryx_n8n_workflow.json</code> into n8n, assign your Gmail credential, then activate the workflow.
+        Import <code>gmail_spam_detection_workflow.json</code> into n8n, assign your Gmail and Header Auth credentials, then click <b>Publish</b>. Keep <code>python api_server.py</code> running while you scan.
       </div>
     </div>
 
@@ -263,12 +264,12 @@ footer{border-top:1px solid var(--border);padding:28px 5%;display:flex;align-ite
 
 <section id="how">
   <div class="section-tag">&#11041; How It Works</div>
-  <h2>Three layers of <span>protection</span></h2>
-  <p class="section-sub">Every email is analysed at multiple levels — text, links, and images — in one automated pipeline.</p>
+  <h2>Four steps to <span>protection</span></h2>
+  <p class="section-sub">Every email is fetched, classified and reported in one automated pipeline; links and images can be checked on demand.</p>
   <div class="steps">
     <div class="step"><div class="step-num">1</div><h3>Gmail Fetch via n8n</h3><p>n8n connects to your Gmail account and pulls recent messages, extracting subject, sender, and full body text.</p></div>
     <div class="step"><div class="step-num">2</div><h3>AI Classification</h3><p>Each email is sent to the local Cyberastryx BiLSTM model via the FastAPI endpoint and classified instantly.</p></div>
-    <div class="step"><div class="step-num">3</div><h3>URL &amp; Image Scan</h3><p>Links and embedded images are checked for phishing signals, brand impersonation, and suspicious patterns.</p></div>
+    <div class="step"><div class="step-num">3</div><h3>URL &amp; Image Scan</h3><p>Paste any link or image into the Manual Demo below to check it for phishing signals, brand impersonation, and suspicious patterns.</p></div>
     <div class="step"><div class="step-num">4</div><h3>Live Results</h3><p>The frontend receives the full results and displays each email with a colour-coded verdict and confidence score.</p></div>
   </div>
 </section>
@@ -292,6 +293,10 @@ footer{border-top:1px solid var(--border);padding:28px 5%;display:flex;align-ite
   <h2>Paste &amp; test <span>instantly</span></h2>
   <p class="section-sub">Manually test any email text, URL, or image against your local API.</p>
   <div class="demo-wrap">
+    <div class="config-field" style="margin-bottom:18px">
+      <label class="config-label" for="apiKey">API key &mdash; from <code>generate_key.py</code>, saved only in this browser</label>
+      <input class="config-input" id="apiKey" type="password" placeholder="sk-spam-..." autocomplete="off" spellcheck="false">
+    </div>
     <div class="demo-tabs">
       <div class="demo-tab active" data-tab="text">Email Text</div>
       <div class="demo-tab" data-tab="link">URL</div>
@@ -329,22 +334,83 @@ footer{border-top:1px solid var(--border);padding:28px 5%;display:flex;align-ite
 
 <script>
 // ── Inbox Scanner ─────────────────────────────────────────────────────────
+var API = 'http://127.0.0.1:8000';
+// n8n fetches from Gmail and classifies every email before it answers; ten
+// take ~15s, fifty can take over a minute.
+var SCAN_TIMEOUT_MS = 180000;
+
 const n8nDot = document.getElementById('n8nDot');
 const n8nStatusText = document.getElementById('n8nStatusText');
 
-async function checkN8n() {
-  const url = document.getElementById('webhookUrl').value.trim();
+function setStatus(kind, text) {
+  n8nDot.className = 'n8n-dot' + (kind ? ' ' + kind : '');
+  n8nStatusText.textContent = text;
+}
+
+function n8nOrigin(webhookUrl) {
+  try { return new URL(webhookUrl).origin; } catch (e) { return null; }
+}
+
+// Reachability only. This must never GET the webhook itself: that runs the
+// whole workflow (Gmail fetch + classification), and this check fires on
+// every page load and every edit of the URL field.
+async function isN8nUp(webhookUrl) {
+  const origin = n8nOrigin(webhookUrl);
+  if (!origin) return false;
   try {
-    const r = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(3000) });
-    n8nDot.className = 'n8n-dot ok';
-    n8nStatusText.textContent = 'n8n connected';
-  } catch(e) {
-    n8nDot.className = 'n8n-dot err';
-    n8nStatusText.textContent = 'n8n not reachable';
+    // no-cors: the response is opaque, but the promise only rejects when
+    // nothing answers, which is all this needs to know.
+    await fetch(origin + '/healthz', { mode: 'no-cors', signal: AbortSignal.timeout(3000) });
+    return true;
+  } catch (e) {
+    return false;
   }
 }
-checkN8n();
-document.getElementById('webhookUrl').addEventListener('blur', checkN8n);
+
+// Returns 'ok', 'model_not_loaded', or null when the API is not running.
+async function apiStatus() {
+  try {
+    const r = await fetch(API + '/health', { signal: AbortSignal.timeout(3000) });
+    return (await r.json()).status || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function checkConnection() {
+  const url = document.getElementById('webhookUrl').value.trim();
+  setStatus('', 'Checking n8n and API…');
+  const [n8n, api] = await Promise.all([isN8nUp(url), apiStatus()]);
+  if (n8n && api === 'ok') setStatus('ok', 'n8n and API running');
+  else if (!n8n && !api) setStatus('err', 'n8n and API not running');
+  else if (!n8n) setStatus('err', 'n8n not reachable at ' + (n8nOrigin(url) || 'that URL'));
+  else if (!api) setStatus('err', 'API not running on port 8000');
+  else setStatus('err', 'API running, model still loading');
+  return { n8n: n8n, api: api };
+}
+checkConnection();
+document.getElementById('webhookUrl').addEventListener('change', checkConnection);
+
+// Turn a failed fetch into something actionable. A browser reports every
+// network-level failure (refused, CORS, unregistered webhook) as the same
+// bare "Failed to fetch", so probe the pieces to find which one is down.
+async function explainFetchFailure(err) {
+  if (err && err.name === 'TimeoutError') {
+    return 'The scan took longer than ' + (SCAN_TIMEOUT_MS / 1000) + 's. Try fewer emails.';
+  }
+  const s = await checkConnection();
+  if (!s.n8n) return 'Cannot reach n8n. Start it, then scan again.';
+  return 'n8n is running but the scan webhook did not answer. In n8n, open ' +
+         '“Gmail Spam Detection” and click Publish: the webhook only exists while the workflow is published.';
+}
+
+// n8n answers with an empty 200 when a node in the workflow fails.
+async function explainEmptyResponse() {
+  const api = await apiStatus();
+  if (!api) return 'The workflow failed at “Classify Email”: the Cyberastryx API is not running. Start it with python api_server.py.';
+  if (api !== 'ok') return 'The workflow failed at “Classify Email”: the API is up but its model has not loaded.';
+  return 'The n8n workflow failed partway through. Open n8n → Executions to see which node failed.';
+}
 
 document.getElementById('scanInboxBtn').addEventListener('click', scanInbox);
 
@@ -366,51 +432,76 @@ async function scanInbox() {
   cards.innerHTML = [1,2,3,4,5].map(() => '<div class="skeleton skel-card"></div>').join('');
 
   try {
-    const res = await fetch(url + '?limit=' + limit + '&filter=' + filter, {
-      method: 'GET',
-      signal: AbortSignal.timeout(30000)
-    });
-    if (!res.ok) throw new Error('n8n returned HTTP ' + res.status + '. Is the workflow active?');
-    const data = await res.json();
+    let res;
+    try {
+      res = await fetch(url + '?limit=' + encodeURIComponent(limit) + '&filter=' + encodeURIComponent(filter), {
+        method: 'GET',
+        signal: AbortSignal.timeout(SCAN_TIMEOUT_MS)
+      });
+    } catch (err) {
+      throw new Error(await explainFetchFailure(err));
+    }
+    if (!res.ok) throw new Error('n8n returned HTTP ' + res.status + '. Open n8n → Executions to see which node failed.');
+    const raw = await res.text();
+    if (!raw.trim()) throw new Error(await explainEmptyResponse());
+    let data;
+    try { data = JSON.parse(raw); }
+    catch (err) { throw new Error('n8n returned something that is not JSON: ' + raw.slice(0, 120)); }
     const emails = Array.isArray(data) ? data : (data.emails || data.results || []);
 
     if (!emails.length) {
       cards.innerHTML = '<div class="inbox-empty"><div class="inbox-empty-icon">✓</div><div>No emails found. Try changing the filter.</div></div>';
-      title.textContent = 'Scan complete — inbox empty';
+      title.textContent = 'Scan complete — no emails matched';
     } else {
       renderCards(emails);
-      const spamCount = emails.filter(e => (e.verdict||'').toUpperCase() === 'SPAM').length;
-      title.textContent = spamCount > 0
-        ? '⚠ ' + spamCount + ' spam detected out of ' + emails.length + ' emails'
-        : '✓ All ' + emails.length + ' emails look clean';
+      title.textContent = summarise(emails);
       countBadge.style.display = '';
       countBadge.textContent = emails.length + ' email' + (emails.length !== 1 ? 's' : '');
     }
-    n8nDot.className = 'n8n-dot ok';
-    n8nStatusText.textContent = 'Connected — scan complete';
+    setStatus('ok', 'Connected — scan complete');
   } catch(e) {
-    cards.innerHTML = '<div class="inbox-error">⚠ ' + e.message + '<br><br><b>Troubleshooting:</b><br>1. Make sure n8n is running on port 5678<br>2. Import and <b>activate</b> cyberastryx_n8n_workflow.json<br>3. Make sure Cyberastryx API is running on port 8000</div>';
+    cards.innerHTML = '<div class="inbox-error">⚠ ' + esc(e.message) +
+      '<br><br><b>Checklist:</b><br>1. n8n is running (default port 5678)<br>' +
+      '2. <code>gmail_spam_detection_workflow.json</code> is imported and <b>published</b> in n8n<br>' +
+      '3. The Cyberastryx API is running: <code>python api_server.py</code> (port 8000)</div>';
     title.textContent = 'Scan failed';
-    n8nDot.className = 'n8n-dot err';
-    n8nStatusText.textContent = 'Connection failed';
+    if (n8nDot.className.indexOf('err') === -1) setStatus('err', 'Scan failed');
   }
 
   btn.disabled = false;
   btn.innerHTML = '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path d="M21 21l-4.35-4.35M17 11A6 6 0 1 1 5 11a6 6 0 0 1 12 0z"/></svg> Scan Inbox';
 }
 
+function verdictOf(e) {
+  var v = (e.verdict || 'UNKNOWN').toUpperCase();
+  return v === 'HAM' ? 'CLEAN' : v;
+}
+
+function summarise(emails) {
+  var n = emails.length;
+  var spam = emails.filter(function(e) { return verdictOf(e) === 'SPAM'; }).length;
+  var susp = emails.filter(function(e) { return verdictOf(e) === 'SUSPICIOUS'; }).length;
+  var clean = emails.filter(function(e) { return verdictOf(e) === 'CLEAN'; }).length;
+  if (spam) return '⚠ ' + spam + ' spam' + (susp ? ' and ' + susp + ' suspicious' : '') + ' out of ' + n + ' emails';
+  if (susp) return '⚠ ' + susp + ' suspicious out of ' + n + ' emails — worth a look';
+  if (clean === n) return '✓ All ' + n + ' emails look clean';
+  return (n - clean) + ' of ' + n + ' emails could not be classified';
+}
+
 function renderCards(emails) {
   const cards = document.getElementById('emailCards');
   cards.innerHTML = emails.map(function(e) {
-    var verdict = (e.verdict || 'UNKNOWN').toUpperCase();
-    if (verdict === 'HAM') verdict = 'CLEAN';
+    var verdict = verdictOf(e);
     var isSpam  = verdict === 'SPAM';
     var isSusp  = verdict === 'SUSPICIOUS';
     var isClean = verdict === 'CLEAN';
     var dotCls  = isSpam ? 'dot-spam' : isSusp ? 'dot-susp' : isClean ? 'dot-clean' : 'dot-unk';
-    var cardCls = isSpam ? 'is-spam' : isSusp ? 'is-susp' : 'is-clean';
+    var cardCls = isSpam ? 'is-spam' : isSusp ? 'is-susp' : isClean ? 'is-clean' : 'is-unk';
     var vCls    = isSpam ? 'cv-spam' : isSusp ? 'cv-susp' : isClean ? 'cv-clean' : 'cv-unk';
-    var conf    = e.confidence != null ? (e.confidence * 100).toFixed(1) + '%' : '';
+    // Show risk (spam probability) rather than confidence: confidence is in
+    // whichever label won, so a clean email at 95% read like a threat.
+    var risk    = e.risk != null ? e.risk : (e.spam_prob != null ? Math.round(e.spam_prob * 100) : null);
+    var conf    = risk != null ? 'risk ' + risk + '%' : '';
     var date    = e.date ? new Date(e.date).toLocaleDateString(undefined, {month:'short', day:'numeric'}) : '';
     var subject = esc(e.subject || '(no subject)');
     var from    = esc(e.from || '');
@@ -424,7 +515,8 @@ function renderCards(emails) {
       '</div>' +
       '<div class="card-meta">' +
         '<div class="card-verdict ' + vCls + '">' + verdict + '</div>' +
-        (conf ? '<div class="card-conf">' + conf + '</div>' : '') +
+        (conf ? '<div class="card-conf" title="Model confidence in its label: ' +
+          (e.confidence != null ? (e.confidence * 100).toFixed(1) + '%' : 'n/a') + '">' + conf + '</div>' : '') +
         (date ? '<div class="card-date">' + date + '</div>' : '') +
       '</div>' +
     '</div>';
@@ -445,8 +537,13 @@ document.querySelectorAll('.demo-tab').forEach(function(t) {
   });
 });
 
-var API = 'http://127.0.0.1:8000';
-var API_KEY = 'YOUR_API_KEY_HERE'; // paste a key from spam_detection/api_keys.json (generate one with generate_key.py)
+// The key lives in this browser's localStorage, never in this file, so it
+// cannot end up committed alongside the site.
+var apiKeyInput = document.getElementById('apiKey');
+try { apiKeyInput.value = localStorage.getItem('cyberastryx.apiKey') || ''; } catch (e) {}
+apiKeyInput.addEventListener('input', function() {
+  try { localStorage.setItem('cyberastryx.apiKey', apiKeyInput.value.trim()); } catch (e) {}
+});
 
 document.getElementById('demoTextBtn').addEventListener('click', function() { demoScan('text'); });
 document.getElementById('demoLinkBtn').addEventListener('click', function() { demoScan('link'); });
@@ -457,29 +554,49 @@ async function demoScan(type) {
   var body, endpoint;
   if (type === 'text')  { var v = document.getElementById('d-text').value.trim(); if(!v)return; body={text:v}; endpoint='/v1/classify'; }
   else if(type === 'link') { var v = document.getElementById('d-link').value.trim(); if(!v)return; body={url:v}; endpoint='/v1/check-link'; }
-  else { var v = document.getElementById('d-image').value.trim(); if(!v)return; body={url:v}; endpoint='/v1/check-image'; }
+  else { var v = document.getElementById('d-image').value.trim(); if(!v)return; body={image_url:v}; endpoint='/v1/check-image'; }
   res.style.display='block';
   res.innerHTML='<span style="color:var(--muted)">Scanning…</span>';
+  var headers = {'Content-Type':'application/json'};
+  var key = apiKeyInput.value.trim();
+  if (key) headers['Authorization'] = 'Bearer ' + key;
+  var r;
   try {
-    var r = await fetch(API + endpoint, {method:'POST', headers:{'Content-Type':'application/json', 'Authorization':'Bearer ' + API_KEY}, body:JSON.stringify(body)});
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    renderDemo(res, await r.json());
+    r = await fetch(API + endpoint, {method:'POST', headers:headers, body:JSON.stringify(body)});
   } catch(e) {
-    res.innerHTML='<div class="demo-error">⚠ Cannot reach API — run <code>python api_server.py</code> first.</div>';
+    res.innerHTML='<div class="demo-error">⚠ Cannot reach the API at 127.0.0.1:8000 — run <code>python api_server.py</code> first.</div>';
+    return;
   }
+  if (r.status === 401) {
+    res.innerHTML='<div class="demo-error">⚠ The API rejected the key. Paste a key from <code>generate_key.py</code> into the API key field above.</div>';
+    return;
+  }
+  if (!r.ok) {
+    var detail = '';
+    try { var j = await r.json(); detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail || ''); } catch(e) {}
+    res.innerHTML='<div class="demo-error">⚠ API returned HTTP ' + r.status + (detail ? ': ' + esc(detail) : '') + '</div>';
+    return;
+  }
+  renderDemo(res, await r.json());
 }
 
 function renderDemo(el, d) {
   var verdict = (d.verdict||d.label||d.prediction||'UNKNOWN').toUpperCase();
   if(verdict==='HAM') verdict='CLEAN';
   var score = d.risk_score!=null ? d.risk_score : (d.spam_prob!=null ? Math.round(d.spam_prob*100) : (d.confidence!=null ? Math.round(d.confidence*100) : 0));
+  // Only an explicit CLEAN is green. A check that could not run (ERROR) must
+  // not look like a safe result.
+  if (verdict !== 'SPAM' && verdict !== 'SUSPICIOUS' && verdict !== 'CLEAN' && !verdict.includes('PHISH')) {
+    el.innerHTML = '<div class="demo-error">⚠ Could not check this' + (d.error ? ': ' + esc(d.error) : '.') + '</div>';
+    return;
+  }
   var vc = verdict==='SPAM'?'dv-spam':verdict.includes('PHISH')?'dv-phish':verdict==='SUSPICIOUS'?'dv-susp':'dv-clean';
   var bc = verdict==='SPAM'?'#ff5d6c':verdict.includes('PHISH')?'#ffa23d':verdict==='SUSPICIOUS'?'#f5c842':'#3ddc84';
-  var h = '<div class="d-verdict '+vc+'">'+verdict+'</div>';
+  var h = '<div class="d-verdict '+vc+'">'+esc(verdict)+'</div>';
   h += '<div class="d-meta">Risk score: '+score+' / 100</div>';
   h += '<div class="d-bar"><div class="d-fill" style="background:'+bc+'"></div></div>';
   if(d.confidence!=null) h += '<div class="d-meta">Confidence: '+(d.confidence*100).toFixed(1)+'%</div>';
-  if(d.signals&&d.signals.length){ h+='<ul class="signals">'; d.signals.sort(function(a,b){return b.weight-a.weight;}).forEach(function(s){h+='<li><span>'+s.description+'</span><span class="w">+'+s.weight+'</span></li>';}); h+='</ul>';}
+  if(d.signals&&d.signals.length){ h+='<ul class="signals">'; d.signals.sort(function(a,b){return b.weight-a.weight;}).forEach(function(s){h+='<li><span>'+esc(s.description)+'</span><span class="w">+'+esc(s.weight)+'</span></li>';}); h+='</ul>';}
   el.innerHTML=h;
   setTimeout(function(){ var f=el.querySelector('.d-fill'); if(f) f.style.width=score+'%'; }, 100);
 }

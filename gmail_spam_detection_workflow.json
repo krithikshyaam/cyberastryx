@@ -86,7 +86,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ text: $json.emailText }) }}",
+        "jsonBody": "={{ JSON.stringify({ text: $json.emailText, email_id: $json.id }) }}",
         "options": {
           "response": {
             "response": {}
@@ -294,6 +294,42 @@
       ],
       "id": "a31600f4-b92c-492b-8a75-8a9bc27c52ce",
       "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5b1e7c2a-3f0d-4d8e-9a61-2c4f0e9b7d11",
+              "leftValue": "={{ $('Webhook').isExecuted }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1648,
+        560
+      ],
+      "id": "8c0d2f4e-6a7b-4c1d-9e3f-5a2b7c8d9e01",
+      "name": "From Gmail Trigger?",
+      "notes": "Website scans (Webhook) end here: they must never add or remove Gmail labels. Only Gmail Trigger executions continue to the archive logic.",
+      "notesInFlow": true
     }
   ],
   "pinData": {},
@@ -335,7 +371,7 @@
       "main": [
         [
           {
-            "node": "If",
+            "node": "From Gmail Trigger?",
             "type": "main",
             "index": 0
           },
@@ -407,6 +443,18 @@
             "index": 0
           }
         ]
+      ]
+    },
+    "From Gmail Trigger?": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
       ]
     }
   },
