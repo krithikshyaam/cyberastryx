@@ -1,10 +1,31 @@
+# Secrets
 api_keys.json
+api_keys.json.tmp
+api_key_usage.json
+api_key_usage.json.tmp
 *.key
 .env
-data/*.csv
-outputs/
+
+# Python
 __pycache__/
 *.pyc
+
+# Training and runtime output. The served baseline model, its tokenizer, the
+# report plots and the datasets stay tracked on purpose, so a fresh clone can
+# run api_server.py without training first.
+spam_detection/outputs/logs/
+spam_detection/outputs/models/*
+!spam_detection/outputs/models/baseline_bilstm/
+!spam_detection/outputs/models/tokenizer.json
+spam_detection/outputs/monitoring/*.jsonl
+spam_detection/outputs/monitoring/*.csv
+spam_detection/outputs/evaluation/
+spam_detection/data/raw/
+spam_detection/data/feedback_store.jsonl
+spam_detection/data/retrain_history.json
+spam_detection/data/augmented_dataset.csv
+
+# Editors and OS
 .vscode/
 node_modules/
 *.log
