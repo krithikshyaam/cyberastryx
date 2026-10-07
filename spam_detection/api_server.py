@@ -9,6 +9,8 @@ Exposes:
   POST /v1/check-image        ← image heuristics + OCR (site demo panel)
   POST /feedback              ← submit a correction   (see feedback_loop.py)
   GET  /feedback/stats|history, POST /feedback/retrain
+  GET  /v1/stats              ← prediction-log summary for the web dashboards
+  GET  /v1/model              ← the served model, its corpus and test metrics
   GET  /v1/models             ← model listing (required by OpenAI-compatible clients)
   GET  /v1/keys               ← masked key listing
   GET  /health                ← health check
@@ -28,6 +30,7 @@ Run:
 """
 
 import os
+import re
 import sys
 import json
 import uuid
@@ -38,7 +41,7 @@ from datetime import datetime
 from typing import Optional
 
 # ── FastAPI ──────────────────────────────────────────────────────────────────
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
@@ -48,13 +51,15 @@ import uvicorn
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src import config
 from src.predict import SpamPredictor
+from src import model_info
 from link_image_checker import LinkImageChecker
 from key_store import (
     API_KEYS_FILE, load_api_keys, is_active, generate_api_key,
     load_usage, record_request, request_count,
 )
 from feedback_loop import get_feedback_router
-from monitoring import PredictionLogger
+from monitoring import PredictionLogger, MonitoringStats
+from email_features import URGENCY_KEYWORDS, SPAM_KEYWORDS, PHISHING_KEYWORDS
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -104,6 +109,7 @@ class ClassifyRequest(BaseModel):
     text: str
     threshold: float = Field(0.5, ge=0, le=1)   # spam_prob at or above this is SPAM
     email_id: str = ""      # optional; lets POST /feedback update the prediction log
+    explain: bool = False   # also return the keyword signals found in the text
 
 # Upper bound per call — the extension sends at most 40 rows at a time.
 MAX_BATCH = 256
@@ -165,6 +171,33 @@ def _log_predictions(texts: list, results: list, elapsed_ms: float, email_ids: l
         except OSError as e:
             log.warning(f"Could not write prediction log: {e}")
             return
+
+
+_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+
+
+def _text_signals(text: str) -> dict:
+    """
+    Rule-based signals shown next to a verdict. These are the phrase lists
+    from email_features.py matched against the text; they describe the email,
+    they are not what the model based its score on.
+    """
+    lowered = text.lower()
+
+    def found(phrases):
+        # Whole words only, with the apostrophe counted as part of a word:
+        # "won" must not match "wonderful" or "won't".
+        return [p for p in phrases if re.search(r"(?<![a-z0-9'])" + re.escape(p) + r"(?![a-z0-9'])", lowered)]
+
+    letters = [c for c in text if c.isalpha()]
+    return {
+        "spam_keywords"    : found(SPAM_KEYWORDS),
+        "urgency_keywords" : found(URGENCY_KEYWORDS),
+        "phishing_keywords": found(PHISHING_KEYWORDS),
+        "url_count"        : len(_URL_RE.findall(text)),
+        "caps_ratio"       : round(sum(c.isupper() for c in letters) / len(letters), 3) if letters else 0.0,
+        "exclamations"     : text.count("!"),
+    }
 
 
 def _reload_predictor(model_type: str):
@@ -310,8 +343,12 @@ def classify(
 
     start = time.perf_counter()
     result = model.predict(body.text, body.threshold)
-    _log_predictions([body.text], [result], (time.perf_counter() - start) * 1000, [body.email_id])
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    _log_predictions([body.text], [result], elapsed_ms, [body.email_id])
     result["action"] = "move_to_spam" if result["label"] == "SPAM" else "keep_in_inbox"
+    if body.explain:
+        result["inference_ms"] = round(elapsed_ms, 1)
+        result["signals"] = _text_signals(body.text)
     return result
 
 
@@ -383,6 +420,31 @@ def check_image(
     d["action"]  = "block" if d["is_spam"] else "allow"
     d["ocr_text"] = (result.details.get("ocr") or {}).get("ocr_text", "")
     return d
+
+
+@app.get("/v1/stats")
+def stats(
+    days: int = Query(30, ge=1, le=365),
+    recent: int = Query(50, ge=0, le=500),
+    api_key: str = Depends(verify_api_key),
+):
+    """
+    Summary of the prediction log for the web dashboards: totals, a daily
+    series, the confidence distribution and the latest predictions. The log
+    never holds email text, so neither does this.
+    """
+    return MonitoringStats().dashboard(days=days, recent=recent)
+
+
+@app.get("/v1/model")
+def model_details(api_key: str = Depends(verify_api_key)):
+    """
+    The model being served: architecture, when it was trained, the corpus, and
+    its held-out test metrics when they were recorded for this exact file.
+    """
+    info = model_info.describe(MODEL_TYPE)
+    info["loaded"] = predictor is not None
+    return info
 
 
 @app.get("/v1/keys")

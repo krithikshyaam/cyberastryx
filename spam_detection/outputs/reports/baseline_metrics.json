@@ -1,0 +1,11 @@
+{
+  "model_type": "baseline",
+  "fingerprint": "507ed5e62f83a2f0342579c03298bc4da456360acf1f0b4979e4b5f674bb1bdf",
+  "evaluated_at": "2026-10-07T00:00:00+00:00",
+  "test_samples": 8831,
+  "accuracy": 0.9947,
+  "precision": 0.9952,
+  "recall": 0.9957,
+  "f1": 0.9955,
+  "auc": 0.9996
+}

@@ -213,6 +213,11 @@ python monitoring.py --export --days 30
 - Daily volume chart (spam vs ham)
 - Confidence distribution
 
+Training writes the model's held-out test metrics to
+`outputs/reports/<model>_metrics.json` together with a fingerprint of the model
+file. `/v1/model` only reports metrics whose fingerprint matches the file being
+served, so a retrained or swapped model never shows another model's numbers.
+
 **Prediction logging** is built into api_server.py: every call to
 `/v1/classify`, `/v1/classify-batch` and `/v1/chat/completions` is logged to
 `outputs/monitoring/predictions.jsonl` (label, probabilities, timing and text
@@ -316,7 +321,7 @@ Everything except `/health` requires `Authorization: Bearer <key>` (unless
 | GET | /health | Server health check |
 | GET | /v1/models | List available models |
 | POST | /v1/chat/completions | n8n-compatible classification |
-| POST | /v1/classify | Direct classification. Optional `threshold` (default 0.5) and `email_id` |
+| POST | /v1/classify | Direct classification. Optional `threshold` (default 0.5), `email_id`, and `explain` (adds keyword signals and timing) |
 | POST | /v1/classify-batch | Classify `{"texts": [...]}` in one call (browser extension) |
 | POST | /v1/check-link | URL heuristics |
 | POST | /v1/check-image | Image heuristics + OCR (`{"image_url": ...}`) |
@@ -324,6 +329,8 @@ Everything except `/health` requires `Authorization: Bearer <key>` (unless
 | GET | /feedback/stats | Feedback statistics |
 | POST | /feedback/retrain | Start retraining in the background |
 | GET | /feedback/history | Retrain history |
+| GET | /v1/stats | Prediction-log summary for the web dashboards (`?days=30&recent=50`) |
+| GET | /v1/model | Served model, training corpus size, and test metrics for that exact model file |
 | GET | /v1/keys | List API keys, masked, with request counts |
 
 ---

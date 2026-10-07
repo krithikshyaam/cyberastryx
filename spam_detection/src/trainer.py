@@ -16,6 +16,7 @@ from src.data_loader import load_dataset, split_dataset, compute_weights
 from src.preprocessor import SpamTokenizer
 from src.models.baseline_model import build_bilstm_model, get_baseline_callbacks
 from src.evaluator import evaluate_model, plot_training_history
+from src.model_info import save_metrics
 
 
 def setup_gpu():
@@ -82,6 +83,7 @@ def train_baseline(splits=None):
     y_pred_prob = model.predict(X_test, batch_size=256).flatten()
     y_pred = (y_pred_prob > 0.5).astype(int)
     evaluate_model(y_test, y_pred, y_pred_prob, model_name="BiLSTM Baseline")
+    save_metrics("baseline", y_test, y_pred_prob)
     plot_training_history(history, save_path=f"{config.REPORTS_DIR}/baseline_training.png")
 
     print(f"\n✓ Baseline model saved -> {config.BASELINE_MODEL_PATH}")
@@ -237,6 +239,7 @@ def train_transformer(splits=None):
         patience=cfg["patience"],
     )
     evaluate_model(y_test, (y_pred_prob > 0.5).astype(int), y_pred_prob, model_name="BERT")
+    save_metrics("transformer", y_test, y_pred_prob)
     print(f"\n✓ BERT model saved -> {config.TRANSFORMER_MODEL_PATH}")
     return y_test, y_pred_prob
 

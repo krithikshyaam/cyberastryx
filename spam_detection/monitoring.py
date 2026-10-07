@@ -202,6 +202,85 @@ class MonitoringStats:
 
         return stats
 
+    def dashboard(self, days: int = 30, recent: int = 50) -> dict:
+        """
+        The prediction log summarised for the web dashboards: totals, a
+        zero-filled daily series, the confidence distribution, and the most
+        recent predictions. Always the same shape, including when the log is
+        empty, so the page does not need a separate empty case per chart.
+        """
+        df = self.logger.load(days=days)
+        bucket_labels = ["<60%", "60-70%", "70-80%", "80-90%", "90-100%"]
+
+        today = datetime.utcnow().date()
+        dates = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+        daily = {d: {"date": d, "total": 0, "spam": 0, "ham": 0} for d in dates}
+
+        out = {
+            "period_days"    : days,
+            "total"          : 0,
+            "spam"           : 0,
+            "ham"            : 0,
+            "spam_rate"      : None,
+            "avg_confidence" : None,
+            "avg_response_ms": None,
+            "p95_response_ms": None,
+            "labelled"       : 0,
+            "accuracy"       : None,
+            "last_prediction": None,
+            "confidence_distribution": [{"range": b, "count": 0} for b in bucket_labels],
+            "daily"          : list(daily.values()),
+            "recent"         : [],
+        }
+        if df.empty:
+            return out
+
+        df = df.sort_values("ts")
+        is_spam = df.label == "SPAM"
+        out.update(
+            total=int(len(df)),
+            spam=int(is_spam.sum()),
+            ham=int((~is_spam).sum()),
+            spam_rate=round(float(is_spam.mean()), 4),
+            avg_confidence=round(float(df.confidence.mean()), 4),
+            avg_response_ms=round(float(df.response_ms.mean()), 1),
+            p95_response_ms=round(float(df.response_ms.quantile(0.95)), 1),
+        )
+
+        labelled = df[df.was_correct.notna()]
+        if len(labelled):
+            out["labelled"] = int(len(labelled))
+            out["accuracy"] = round(float(labelled.was_correct.astype(bool).mean()), 4)
+
+        counts, _ = np.histogram(df.confidence, bins=[0, 0.6, 0.7, 0.8, 0.9, 1.01])
+        out["confidence_distribution"] = [
+            {"range": b, "count": int(c)} for b, c in zip(bucket_labels, counts)
+        ]
+
+        for date, group in df.groupby(df["ts"].dt.date.astype(str)):
+            if date in daily:
+                spam = int((group.label == "SPAM").sum())
+                daily[date] = {"date": date, "total": int(len(group)), "spam": spam, "ham": int(len(group)) - spam}
+        out["daily"] = list(daily.values())
+
+        def row(r):
+            return {
+                "ts"           : r.ts.isoformat(),
+                "email_id"     : r.email_id or "",
+                "label"        : r.label,
+                "spam_prob"    : float(r.spam_prob),
+                "confidence"   : float(r.confidence),
+                "response_ms"  : float(r.response_ms),
+                "text_len"     : int(r.text_len),
+                "model_type"   : r.model_type,
+                "correct_label": r.correct_label if isinstance(r.correct_label, str) else None,
+            }
+
+        tail = df.tail(recent).iloc[::-1]
+        out["recent"] = [row(r) for r in tail.itertuples()]
+        out["last_prediction"] = out["recent"][0] if out["recent"] else None
+        return out
+
     def print_report(self, days: int = 7):
         stats = self.compute(days=days)
         if "error" in stats:
