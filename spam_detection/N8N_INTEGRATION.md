@@ -12,8 +12,8 @@ Webhook ─► Get many messages ───┘                                  �
 
 - **Gmail Trigger path** — every new email is classified; spam is labelled
   `SPAM` and taken out of the inbox.
-- **Webhook path** — `cyberastryx_site.html` calls it to scan the inbox on
-  demand. It is read-only: the *From Gmail Trigger?* node stops webhook runs
+- **Webhook path** — the site's Inbox Scanner (`web/`) calls it to scan the
+  inbox on demand. It is read-only: the *From Gmail Trigger?* node stops webhook runs
   before any label is added or removed.
 
 Tested with n8n 2.11.
@@ -121,4 +121,4 @@ logged prediction for that email. See `PRODUCTION_README.md` → U3.
 | Webhook returns an empty body | A node failed — almost always *Classify Email* because the API is not running. See n8n → Executions |
 | *Classify Email*: 401 | Header Auth value is missing the `Bearer ` prefix, or the key was revoked |
 | *Classify Email*: connection refused | API not running, or n8n is in Docker and needs `host.docker.internal` |
-| Site shows results, then resets | The page is served by an auto-reloading dev server; see the root README |
+| Site says the webhook did not answer | Workflow not published, or the webhook address in the site's Settings is wrong |
