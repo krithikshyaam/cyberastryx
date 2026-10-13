@@ -9,6 +9,7 @@ api_key_usage.json.tmp
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
 
 # Training and runtime output. The served baseline model, its tokenizer, the
 # report plots and the datasets stay tracked on purpose, so a fresh clone can

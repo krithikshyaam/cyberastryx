@@ -44,6 +44,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src import config
+from state_paths import state_path
 
 log = logging.getLogger("feedback")
 logging.basicConfig(
@@ -54,9 +55,9 @@ logging.basicConfig(
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 DATA_DIR        = Path(__file__).resolve().parent / "data"
-FEEDBACK_STORE  = DATA_DIR / "feedback_store.jsonl"       # raw corrections
-RETRAIN_LOG     = DATA_DIR / "retrain_history.json"       # history of retrains
-AUGMENTED_CSV   = DATA_DIR / "augmented_dataset.csv"      # base + feedback merged
+FEEDBACK_STORE  = Path(state_path(DATA_DIR / "feedback_store.jsonl"))    # raw corrections
+RETRAIN_LOG     = Path(state_path(DATA_DIR / "retrain_history.json"))    # history of retrains
+AUGMENTED_CSV   = Path(state_path(DATA_DIR / "augmented_dataset.csv"))   # base + feedback merged
 
 FEEDBACK_STORE.parent.mkdir(parents=True, exist_ok=True)
 

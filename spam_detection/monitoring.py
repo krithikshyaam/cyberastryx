@@ -29,11 +29,14 @@ from typing import Optional
 import pandas as pd
 import numpy as np
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from state_paths import state_path
+
 log = logging.getLogger("monitoring")
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 LOG_DIR       = Path(__file__).resolve().parent / "outputs" / "monitoring"
-PRED_LOG      = LOG_DIR / "predictions.jsonl"
+PRED_LOG      = Path(state_path(LOG_DIR / "predictions.jsonl"))
 DAILY_LOG     = LOG_DIR / "daily_stats.json"
 DASHBOARD_HTML= LOG_DIR / "dashboard.html"
 
