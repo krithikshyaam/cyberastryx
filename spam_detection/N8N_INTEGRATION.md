@@ -108,7 +108,7 @@ POST http://127.0.0.1:8000/feedback          (same Header Auth credential)
 ```
 
 *Classify Email* already sends `email_id`, so a correction is matched to the
-logged prediction for that email. See `PRODUCTION_README.md` → U3.
+logged prediction for that email. See `PRODUCTION_GUIDE.md` → U3.
 
 ---
 

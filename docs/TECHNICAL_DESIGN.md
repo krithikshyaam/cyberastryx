@@ -372,7 +372,7 @@ dataset, the served model with a retrain control, and API monitoring. All of
 it reads from the endpoints in section 4. Connection details (API address,
 API key, webhook address) are entered in the site's Settings page and kept in
 the browser. Sign-in, user management, system logs and notifications are
-design-only and labelled as such; see `web/README.md`.
+design-only and labelled as such; see `web/USER_GUIDE.md`.
 
 **Browser extension** (`extension/`, Manifest V3). A content script reads the
 subject, sender and preview of each visible row in Gmail's list, builds the

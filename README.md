@@ -87,13 +87,13 @@ Open <http://127.0.0.1:5173> and sign in with any name and email. Go to
 and **Inbox Scanner** then work against your own model and Gmail.
 
 Sign-in is a demo: there is no account system, so it accepts anything. The API
-key is what protects the API. [`web/README.md`](web/README.md) lists which
+key is what protects the API. [`web/USER_GUIDE.md`](web/USER_GUIDE.md) lists which
 screens show live data and which are samples.
 
 ### Optional: the browser extension
 
 Load `extension/` as an unpacked extension in Chrome and enter the API key in
-its options. See [`extension/README.md`](extension/README.md).
+its options. See [`extension/GUIDE.md`](extension/GUIDE.md).
 
 ## Configuration
 
@@ -242,7 +242,7 @@ for the raw label and for the decision rule. Your own CSV needs the columns
 
 Everything except `/health` needs `Authorization: Bearer <key>` once a key
 exists. Full details are in
-[`spam_detection/PRODUCTION_README.md`](spam_detection/PRODUCTION_README.md).
+[`spam_detection/PRODUCTION_GUIDE.md`](spam_detection/PRODUCTION_GUIDE.md).
 
 ## What to expect from the model
 
@@ -266,9 +266,9 @@ The full list of limitations is in
 
 - [`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md) — architecture, model pipeline, n8n integration, data flow, limitations
 - [`spam_detection/N8N_INTEGRATION.md`](spam_detection/N8N_INTEGRATION.md) — n8n setup and troubleshooting
-- [`spam_detection/PRODUCTION_README.md`](spam_detection/PRODUCTION_README.md) — API endpoints, feedback loop, monitoring, other models
-- [`web/README.md`](web/README.md) — the site: what is live, what is sample, where data is kept
-- [`extension/README.md`](extension/README.md) — the browser extension
+- [`spam_detection/PRODUCTION_GUIDE.md`](spam_detection/PRODUCTION_GUIDE.md) — API endpoints, feedback loop, monitoring, other models
+- [`web/USER_GUIDE.md`](web/USER_GUIDE.md) — the site: what is live, what is sample, where data is kept
+- [`extension/GUIDE.md`](extension/GUIDE.md) — the browser extension
 
 ## License
 

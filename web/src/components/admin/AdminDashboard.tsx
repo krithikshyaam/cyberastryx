@@ -924,8 +924,8 @@ function DocsPage() {
   const guides = [
     { title: "Run everything", file: "README.md", desc: "The API, n8n and this site" },
     { title: "n8n setup", file: "spam_detection/N8N_INTEGRATION.md", desc: "Import, credentials, publish, troubleshooting" },
-    { title: "Production guide", file: "spam_detection/PRODUCTION_README.md", desc: "Feedback loop, monitoring, other models" },
-    { title: "Browser extension", file: "extension/README.md", desc: "Badges on Gmail rows" },
+    { title: "Production guide", file: "spam_detection/PRODUCTION_GUIDE.md", desc: "Feedback loop, monitoring, other models" },
+    { title: "Browser extension", file: "extension/GUIDE.md", desc: "Badges on Gmail rows" },
   ];
   return (
     <div className="space-y-6">

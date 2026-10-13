@@ -8,7 +8,7 @@
 ```
 spam_detection/
 │
-├── PRODUCTION_README.md          ← YOU ARE HERE
+├── PRODUCTION_GUIDE.md           ← YOU ARE HERE
 │
 ├── ── CORE (original) ──────────────────────────────────────
 ├── src/
