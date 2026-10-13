@@ -1,41 +1,80 @@
 # Cyberastryx
 
-Spam detection for Gmail, built around a locally trained model.
+Spam detection for Gmail, built around a model you train and run on your own
+machine. An n8n workflow reads your mail, a local API scores it, and spam is
+archived as it arrives. A web site and a browser extension show the verdicts.
 
-```
-                 spam_detection/api_server.py   (FastAPI, port 8000)
-                                ▲
-        ┌───────────────────────┼────────────────────────┐
-   n8n workflow           extension/              web/
-   auto-archives spam     badges Gmail rows       dashboards, analyzer and
-   as mail arrives        in the browser          on-demand inbox scans
+```mermaid
+flowchart LR
+    Gmail[(Gmail)] <--> N8N["n8n workflow"]
+    N8N --> API["API server<br/>spam_detection/"]
+    Web["Web site<br/>web/"] --> N8N
+    Web --> API
+    Ext["Browser extension<br/>extension/"] --> API
+    API --- Model[["BiLSTM / BERT"]]
 ```
 
 | Path | What it is |
 |---|---|
-| [`spam_detection/`](spam_detection/) | Model training, the REST API, feedback loop, monitoring |
-| [`gmail_spam_detection_workflow.json`](gmail_spam_detection_workflow.json) | n8n workflow: Gmail trigger + the site's scan webhook |
-| [`extension/`](extension/) | Chrome extension that badges each inbox row |
+| [`spam_detection/`](spam_detection/) | Model training, the REST API, feedback loop, monitoring, tests |
+| [`gmail_spam_detection_workflow.json`](gmail_spam_detection_workflow.json) | n8n workflow: Gmail trigger and the site's scan webhook |
 | [`web/`](web/) | The site: landing page, user dashboard, admin console (React + Vite) |
+| [`extension/`](extension/) | Chrome extension that badges each inbox row |
+| [`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md) | Architecture, model pipeline, data flow, limitations |
 
-## Run it
+## Contents
 
-Three things have to be running. Use a separate terminal for each.
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Training your own model](#training-your-own-model)
+- [Sample data and tests](#sample-data-and-tests)
+- [API at a glance](#api-at-a-glance)
+- [What to expect from the model](#what-to-expect-from-the-model)
+- [Documentation](#documentation)
+- [License](#license)
 
-**1. The API**
+## Requirements
+
+| For | Needs |
+|---|---|
+| The API and training | Python 3.12 or 3.13 |
+| The web site | Node.js 20 or newer |
+| Gmail automation | [n8n](https://n8n.io) 2.x and a Google account |
+| Image text checks (optional) | The Tesseract OCR program on your `PATH` |
+
+## Quick start
+
+Three things run side by side. Use a separate terminal for each.
+
+### 1. The API
 
 ```bash
 pip install -r spam_detection/requirements.txt
-python spam_detection/generate_key.py --name local      # prints an sk-spam-... key
+python spam_detection/generate_key.py --name local     # prints an sk-spam-... key
 python spam_detection/api_server.py --model baseline
 ```
 
 A trained baseline model is checked in, so this works without training first.
+The server listens on `http://127.0.0.1:8000`; interactive API docs are at
+`/docs`. Check it:
 
-**2. n8n** — import the workflow, attach credentials, publish. Step by step in
+```bash
+curl -X POST http://127.0.0.1:8000/v1/classify \
+  -H "Authorization: Bearer YOUR_KEY" -H "Content-Type: application/json" \
+  -d "{\"text\": \"Congratulations! You won a free prize, click now\"}"
+```
+
+### 2. n8n
+
+Import `gmail_spam_detection_workflow.json`, attach your Gmail and API-key
+credentials, and publish it. Step by step, with troubleshooting, in
 [`spam_detection/N8N_INTEGRATION.md`](spam_detection/N8N_INTEGRATION.md).
 
-**3. The site** (needs Node.js 20 or newer)
+Publishing starts the automation: new mail that the decision rule calls spam
+is labelled `SPAM` and removed from the inbox.
+
+### 3. The web site
 
 ```bash
 cd web
@@ -43,26 +82,198 @@ npm install        # first time only
 npm run dev
 ```
 
-Open <http://127.0.0.1:5173>, sign in with any name and email, then go to
-**Settings**, paste your API key and click **Save & test**. After that
-**Analyze Email** and **Inbox Scanner** work against your own model and Gmail.
+Open <http://127.0.0.1:5173> and sign in with any name and email. Go to
+**Settings**, paste your API key and click **Save & test**. **Analyze Email**
+and **Inbox Scanner** then work against your own model and Gmail.
 
-Sign-in is a demo: there is no account system yet, so it accepts anything. The
-API key is what actually protects the API. [`web/README.md`](web/README.md)
-lists which screens show live data and which are still samples.
+Sign-in is a demo: there is no account system, so it accepts anything. The API
+key is what protects the API. [`web/README.md`](web/README.md) lists which
+screens show live data and which are samples.
 
-## Docs
+### Optional: the browser extension
 
-- [`spam_detection/README.md`](spam_detection/README.md) — training and prediction
-- [`spam_detection/PRODUCTION_README.md`](spam_detection/PRODUCTION_README.md) — API endpoints, feedback loop, monitoring, other models
-- [`spam_detection/N8N_INTEGRATION.md`](spam_detection/N8N_INTEGRATION.md) — n8n setup and troubleshooting
-- [`extension/README.md`](extension/README.md) — the browser extension
-- [`web/README.md`](web/README.md) — the site: what is live, what is sample, where data is kept
+Load `extension/` as an unpacked extension in Chrome and enter the API key in
+its options. See [`extension/README.md`](extension/README.md).
+
+## Configuration
+
+### Environment variables
+
+All are optional. The project runs with none of them set.
+
+| Variable | Read by | Default | Purpose |
+|---|---|---|---|
+| `CYBERASTRYX_STATE_DIR` | API server, `generate_key.py`, `feedback_loop.py`, `monitoring.py` | unset | Directory for the files the API writes while running: API keys, usage counts, the prediction log, the feedback store and retrain history. Unset, they stay inside `spam_detection/`. Set it to keep runtime state out of the source tree; the test suite uses it to avoid touching real data. The directory is created if missing. |
+| `SPAM_API_KEY` | `evaluate_classifier_api.py` | unset | API key for the evaluation script, as an alternative to passing `--api-key` on the command line. |
+| `PORT` | `web/` (`npm run dev`, `npm run preview`) | `5173` | Port the web site is served on. |
+
+Two variables belonging to the libraries are also useful:
+
+| Variable | Purpose |
+|---|---|
+| `TF_CPP_MIN_LOG_LEVEL=3` | Silences TensorFlow's startup messages. |
+| `HF_HOME` | Where Hugging Face caches downloaded models (BERT training only). |
+
+`CYBERASTRYX_STATE_DIR` is read once at startup, so set it before launching:
+
+```bash
+# Linux / macOS
+CYBERASTRYX_STATE_DIR=/var/lib/cyberastryx python spam_detection/api_server.py
+
+# Windows PowerShell
+$env:CYBERASTRYX_STATE_DIR = "C:\cyberastryx-state"; python spam_detection\api_server.py
+```
+
+Use the same value for `generate_key.py`, or the key it creates will land in a
+different place from where the server looks.
+
+### Other settings
+
+| Setting | Where |
+|---|---|
+| Host, port, which model to serve | Command-line flags of `api_server.py` (`--host`, `--port`, `--model`) |
+| Dataset path, hyperparameters, output paths | `spam_detection/src/config.py` |
+| API address, API key, n8n webhook address used by the site | The site's **Settings** page; stored in the browser |
+| Gmail and API-key credentials used by the workflow | n8n's credential store |
+| Spam thresholds used by Gmail automation | The **If** node of the n8n workflow |
+
+### Secrets
+
+No secret is read from an environment variable or stored in the repository.
+API keys live in `api_keys.json`, which is git-ignored; create them with
+`generate_key.py` (`--list` and `--revoke` manage them). Gmail access is held
+by n8n. With no API key created, the API accepts unauthenticated requests,
+which is meant for first-run development only.
+
+## Training your own model
+
+Run these from inside `spam_detection/`, as modules. The code imports `src.*`,
+so `python src/trainer.py` fails with `No module named 'src'`.
+
+**Stage 1 — BiLSTM.** About 15 minutes on a CPU.
+
+```bash
+cd spam_detection
+python -m src.trainer --model baseline
+```
+
+**Stage 2 — BERT.** Fine-tunes `bert-base-uncased`. Practical on a GPU; many
+hours on a CPU.
+
+```bash
+python -m src.trainer --model transformer
+python api_server.py --model transformer        # serve it
+```
+
+**Classify from the command line:**
+
+```bash
+python -m src.predict --model baseline --text "Congratulations! You've won $1000!"
+```
+
+Training saves the model under `outputs/models/`, evaluation plots under
+`outputs/reports/`, and the test metrics next to a fingerprint of the model
+file, which is how the API knows which metrics belong to the model it serves.
+
+### Dataset
+
+Training reads `config.DATA_PATH`:
+`data/processed_data_clean.parquet`, 58,868 emails, 58.6% spam. To train on
+something else, point `DATA_PATH` at a CSV or parquet file with one of these
+layouts (0 = legitimate, 1 = spam):
+
+| Text column | Label column | Example |
+|---|---|---|
+| `full_text` | `label` | the shipped parquet |
+| `text` | `label` | `data/unified_dataset.csv` from `dataset_pipeline.py --merge` |
+
+Retraining replaces the served model. Before relying on a new one, compare it
+on labelled real mail and not only on its test score; see
+[What to expect from the model](#what-to-expect-from-the-model).
+
+## Sample data and tests
+
+[`spam_detection/sample_data/sample_emails.csv`](spam_detection/sample_data/sample_emails.csv)
+holds 26 synthetic emails that are safe to share: 8 spam, 10 legitimate and
+8 edge cases (an empty email, a two-word email, non-English text, links only,
+raw HTML, awkward CSV quoting, digits and symbols, and a legitimate email
+written in spam vocabulary). Every sender is on a reserved example domain or
+an invented one.
+
+Run the tests:
+
+```bash
+cd spam_detection
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+About 180 tests run the real API in-process against the trained model, in
+roughly 20 seconds. They cover text cleaning, every branch of the decision
+rule, API keys, authentication on every endpoint, input validation, edge-case
+inputs and the sample file. The suite sets `CYBERASTRYX_STATE_DIR` to a
+temporary directory, so it never reads or writes your real keys or logs.
+
+Expect one `xfail` in the output. It checks whether the model's *raw* label is
+right on every legitimate sample, which it is not; that is the model's main
+known limitation, recorded as an expected failure instead of being left out.
+
+Score the sample file, or your own labelled mail, against a running API:
+
+```bash
+python evaluate_classifier_api.py --input sample_data/sample_emails.csv --api-key YOUR_KEY
+```
+
+It writes precision, recall and confusion matrices to `outputs/evaluation/`,
+for the raw label and for the decision rule. Your own CSV needs the columns
+`subject`, `from`, `snippet` and `true_label`, and optionally `gmail_category`.
+
+## API at a glance
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/health` | Server up, model loaded |
+| POST | `/v1/classify` | Classify one email |
+| POST | `/v1/classify-batch` | Classify up to 256 texts in one call |
+| POST | `/v1/chat/completions` | The same, in OpenAI's response format |
+| POST | `/v1/check-link`, `/v1/check-image` | Heuristic checks on a URL or an image |
+| GET | `/v1/stats`, `/v1/model`, `/v1/keys` | Dashboards: predictions, the served model, API keys |
+| POST | `/feedback`, `/feedback/retrain` | Submit a correction; retrain on corrections |
+
+Everything except `/health` needs `Authorization: Bearer <key>` once a key
+exists. Full details are in
+[`spam_detection/PRODUCTION_README.md`](spam_detection/PRODUCTION_README.md).
 
 ## What to expect from the model
 
-The baseline BiLSTM is trained on older public corpora (Enron/TREC). On the
-held-out test split of that corpus it scores 99.47% accuracy (F1 0.9955, ROC
-AUC 0.9996), but on a real inbox its raw label over-flags legitimate mail. The pipeline therefore
-only *acts* on a much stricter rule (see the n8n guide); anything the model
-calls spam below that bar is shown as `SUSPICIOUS`, not archived.
+On the held-out test split of its training corpus the baseline BiLSTM scores:
+
+| Accuracy | Precision | Recall | F1 | ROC AUC |
+|---|---|---|---|---|
+| 99.47% | 99.52% | 99.57% | 0.9955 | 0.9996 |
+
+That corpus is Enron- and TREC-era email. On a modern inbox the model's raw
+label flags a great deal of legitimate mail as spam, so the system does not
+act on it. An email is treated as spam only if the model says spam with at
+least 85% confidence and, where Gmail has already filed the message in a
+category, with a spam probability of at least 99%. Anything the model calls
+spam below that bar is shown as *Suspicious* and left alone.
+
+The full list of limitations is in
+[`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md#12-limitations).
+
+## Documentation
+
+- [`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md) — architecture, model pipeline, n8n integration, data flow, limitations
+- [`spam_detection/N8N_INTEGRATION.md`](spam_detection/N8N_INTEGRATION.md) — n8n setup and troubleshooting
+- [`spam_detection/PRODUCTION_README.md`](spam_detection/PRODUCTION_README.md) — API endpoints, feedback loop, monitoring, other models
+- [`web/README.md`](web/README.md) — the site: what is live, what is sample, where data is kept
+- [`extension/README.md`](extension/README.md) — the browser extension
+
+## License
+
+Released under the [MIT License](LICENSE).
+
+The license covers this project's code. The training corpus is derived from
+publicly available email corpora (Enron and TREC), which carry their own
+terms. The web site's visual design originated as a Figma Make export.

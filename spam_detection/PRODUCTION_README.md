@@ -24,6 +24,9 @@ spam_detection/
 │
 ├── api_server.py                 ← OpenAI-compatible REST API
 ├── key_store.py                  ← api_keys.json + api_key_usage.json (shared)
+├── state_paths.py                ← where runtime files go (CYBERASTRYX_STATE_DIR)
+├── sample_data/                  ← synthetic emails for tests and demos
+├── tests/                        ← pytest suite (python -m pytest)
 ├── generate_key.py               ← API key management
 │
 ├── ── UPGRADES (new) ───────────────────────────────────────
