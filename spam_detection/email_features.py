@@ -31,7 +31,9 @@ from dataclasses import dataclass, field, asdict
 from typing import Optional
 from urllib.parse import urlparse
 from link_image_checker import LinkImageChecker
-_link_checker = LinkImageChecker(use_model=False)
+# Links come from untrusted mail, so never follow one to this machine or the
+# local network.
+_link_checker = LinkImageChecker(use_model=False, public_only=True)
 
 
 # ── Known domain lists ────────────────────────────────────────────────────────
@@ -73,6 +75,18 @@ PHISHING_KEYWORDS = [
     "your password", "reset your password", "account verification",
     "banking details", "credit card", "ssn", "social security",
 ]
+
+
+def count_phrases(text_lower: str, phrases) -> int:
+    """
+    How many of the phrases occur in the text as whole words, with the
+    apostrophe counted as part of a word: "won" must not match "wonderful" or
+    "won't", nor "cash" match "cashier". The API's keyword signals use the same rule.
+    """
+    return sum(
+        1 for p in phrases
+        if re.search(r"(?<![a-z0-9'])" + re.escape(p) + r"(?![a-z0-9'])", text_lower)
+    )
 
 
 # ── Feature dataclass ─────────────────────────────────────────────────────────
@@ -194,9 +208,9 @@ class EmailFeatureExtractor:
 
         # Keyword scores
         combined_lower = combined.lower()
-        f.urgency_score      = sum(1 for kw in URGENCY_KEYWORDS  if kw in combined_lower)
-        f.spam_keyword_score = sum(1 for kw in SPAM_KEYWORDS     if kw in combined_lower)
-        f.phishing_score     = sum(1 for kw in PHISHING_KEYWORDS if kw in combined_lower)
+        f.urgency_score      = count_phrases(combined_lower, URGENCY_KEYWORDS)
+        f.spam_keyword_score = count_phrases(combined_lower, SPAM_KEYWORDS)
+        f.phishing_score     = count_phrases(combined_lower, PHISHING_KEYWORDS)
 
         # Other signals
         f.has_unsubscribe    = "unsubscribe" in combined_lower or "opt-out" in combined_lower
@@ -420,12 +434,13 @@ class EmailFeatureExtractor:
         if f.is_html_only:             score += 5
         if f.has_tracking_pixel:       score += 5
 
-        return min(score, 100.0)
         # Link checker results
         for v in f.link_spam_verdicts:
             if v["verdict"] == "PHISHING": score += 30
             elif v["verdict"] == "SPAM":   score += 20
             elif v["verdict"] == "SUSPICIOUS": score += 10
+
+        return min(score, 100.0)
 
 
 # ── n8n Integration helper ────────────────────────────────────────────────────
@@ -448,23 +463,26 @@ def process_gmail_payload(gmail_json: dict) -> str:
     subject = headers.get("Subject", "")
     sender  = headers.get("From", "")
 
-    # Get body
-    body = ""
-    payload = gmail_json.get("payload", {})
-    parts = payload.get("parts", [])
-    if parts:
-        for part in parts:
-            if part.get("mimeType") == "text/plain":
-                import base64
-                data = part.get("body", {}).get("data", "")
-                if data:
-                    body = base64.urlsafe_b64decode(data + "==").decode("utf-8", errors="replace")
-                    break
-    else:
-        import base64
-        data = payload.get("body", {}).get("data", "")
-        if data:
-            body = base64.urlsafe_b64decode(data + "==").decode("utf-8", errors="replace")
+    # Get body: the first text/plain part at any depth. Gmail usually nests it
+    # (multipart/mixed > multipart/alternative > text/plain); a message that is
+    # not multipart carries its body on the payload itself.
+    import base64
+
+    def first_plain(part: dict, top: bool = False) -> str:
+        children = part.get("parts") or []
+        if not children:
+            data = part.get("body", {}).get("data", "")
+            # A single-part message is used whatever its type, as before.
+            if data and (top or part.get("mimeType") == "text/plain"):
+                return base64.urlsafe_b64decode(data + "==").decode("utf-8", errors="replace")
+            return ""
+        for child in children:
+            text = first_plain(child)
+            if text:
+                return text
+        return ""
+
+    body = first_plain(gmail_json.get("payload", {}), top=True)
 
     # Build a synthetic RFC email for parsing
     raw = f"From: {sender}\nSubject: {subject}\n\n{body}"

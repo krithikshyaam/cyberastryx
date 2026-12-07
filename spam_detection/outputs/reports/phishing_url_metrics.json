@@ -1,0 +1,10 @@
+{
+  "dataset": "PhiUSIIL Phishing URL (UCI, CC BY 4.0), hostnames only",
+  "hosts": 219036,
+  "test_hosts": 49525,
+  "auc": 0.9081,
+  "avg_precision": 0.9109,
+  "threshold": 0.95,
+  "precision": 0.9978,
+  "recall": 0.2954
+}

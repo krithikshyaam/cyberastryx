@@ -1,15 +1,17 @@
 # Cyberastryx
 
 Spam detection for Gmail, built around a model you train and run on your own
-machine. An n8n workflow reads your mail, a local API scores it, and spam is
-archived as it arrives. A web site and a browser extension show the verdicts.
+machine. Each person connects their own Gmail on the web site; a local API reads
+it, scores it, and labels spam as it arrives, without moving it out of the inbox.
+An n8n workflow can do the same instead. A browser extension shows the verdicts
+in Gmail.
 
 ```mermaid
 flowchart LR
-    Gmail[(Gmail)] <--> N8N["n8n workflow"]
-    N8N --> API["API server<br/>spam_detection/"]
-    Web["Web site<br/>web/"] --> N8N
-    Web --> API
+    Gmail[(Each person's Gmail)] <--> API["API server<br/>spam_detection/"]
+    Gmail <-.-> N8N["n8n workflow<br/>(optional)"]
+    N8N -.-> API
+    Web["Web site<br/>web/"] --> API
     Ext["Browser extension<br/>extension/"] --> API
     API --- Model[["BiLSTM / BERT"]]
 ```
@@ -72,7 +74,10 @@ credentials, and publish it. Step by step, with troubleshooting, in
 [`spam_detection/N8N_INTEGRATION.md`](spam_detection/N8N_INTEGRATION.md).
 
 Publishing starts the automation: new mail that the decision rule calls spam
-is labelled `SPAM` and removed from the inbox.
+gets the label *Cyberastryx: suspected spam* and stays in the inbox.
+
+n8n is optional. Without it, each person connects their own Gmail on the web
+site; see [Connecting Gmail](#connecting-gmail).
 
 ### 3. The web site
 
@@ -82,13 +87,60 @@ npm install        # first time only
 npm run dev
 ```
 
-Open <http://127.0.0.1:5173> and sign in with any name and email. Go to
-**Settings**, paste your API key and click **Save & test**. **Analyze Email**
-and **Inbox Scanner** then work against your own model and Gmail.
+Create your admin account once, from the repository root (it asks for a
+password):
 
-Sign-in is a demo: there is no account system, so it accepts anything. The API
-key is what protects the API. [`web/USER_GUIDE.md`](web/USER_GUIDE.md) lists which
+```bash
+python spam_detection/manage_users.py add you@example.com --name "Your Name" --admin
+```
+
+Open <http://127.0.0.1:5173> and sign in with it. **Analyze Email** and **Inbox
+Scanner** then work against your own model and Gmail. Add other people under
+**Admin → Users**; sign-up is closed unless the API is started with
+`--open-signup`. Each person connects their own Gmail from the **Inbox
+Scanner**, once the server is set up for it: see [Connecting Gmail](#connecting-gmail).
+[`web/USER_GUIDE.md`](web/USER_GUIDE.md) covers accounts and lists which
 screens show live data and which are samples.
+
+### Connecting Gmail
+
+When a person signs in to a new account, the site asks them to **Give
+access** to their Gmail, and Google's own page lets them choose it and allow
+it. Their inbox is scanned as soon as they come back. "Not now" is remembered;
+**Connect Gmail** in the Inbox Scanner does the same later. That Gmail is then
+theirs alone on the site:
+
+- Their scans read their Gmail and no other. No account, admins included, can
+  scan, connect or disconnect someone else's.
+- The API checks it for new mail every minute and gives spam the label
+  *Cyberastryx: suspected spam*. Nothing is deleted or moved.
+- One Gmail can be connected to one account. **Disconnect** forgets it and
+  cancels the access at Google; so does deleting the account.
+- The access is stored encrypted, in `users.db`, with the key in `gmail.key`
+  beside it. Both are git-ignored.
+
+It asks Google for `gmail.modify`, which reads mail and adds labels and cannot
+send or delete mail. Set the server up once:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), in the project
+   whose OAuth app n8n uses or a new one, enable the **Gmail API**.
+2. **APIs & Services → Credentials → Create credentials → OAuth client ID**,
+   type **Web application**. Under *Authorised redirect URIs* add
+   `http://127.0.0.1:8000/v1/gmail/callback`.
+3. Download the client's JSON and save it as `spam_detection/google_client.json`
+   (in `CYBERASTRYX_STATE_DIR` if you set one). Or set
+   `CYBERASTRYX_GOOGLE_CLIENT_ID` and `CYBERASTRYX_GOOGLE_CLIENT_SECRET`.
+4. **OAuth consent screen → Test users**: add each person's Gmail address.
+5. Restart the API.
+
+While the app is in Google's *Testing* mode, only listed test users (up to 100)
+can connect, and Google ends each connection after 7 days; the site then asks
+the person to connect again. Publishing the app removes both limits, but
+Google reviews apps that ask for `gmail.modify` before letting the public use
+them.
+
+An account that has no Gmail connected but has an n8n webhook (set under
+**Admin → Users**) still scans through n8n.
 
 ### Optional: the browser extension
 
@@ -103,9 +155,14 @@ All are optional. The project runs with none of them set.
 
 | Variable | Read by | Default | Purpose |
 |---|---|---|---|
-| `CYBERASTRYX_STATE_DIR` | API server, `generate_key.py`, `feedback_loop.py`, `monitoring.py` | unset | Directory for the files the API writes while running: API keys, usage counts, the prediction log, the feedback store and retrain history. Unset, they stay inside `spam_detection/`. Set it to keep runtime state out of the source tree; the test suite uses it to avoid touching real data. The directory is created if missing. |
+| `CYBERASTRYX_STATE_DIR` | API server, `generate_key.py`, `manage_users.py`, `feedback_loop.py`, `monitoring.py` | unset | Directory for the files the API writes while running: API keys, website accounts, usage counts, the prediction log, the feedback store and retrain history. Unset, they stay inside `spam_detection/`. Set it to keep runtime state out of the source tree; the test suite uses it to avoid touching real data. The directory is created if missing. |
 | `SPAM_API_KEY` | `evaluate_classifier_api.py` | unset | API key for the evaluation script, as an alternative to passing `--api-key` on the command line. |
 | `PORT` | `web/` (`npm run dev`, `npm run preview`) | `5173` | Port the web site is served on. |
+| `CYBERASTRYX_ALLOWED_ORIGINS` | API server | unset | Comma-separated site addresses browsers may call the API from, besides this machine. |
+| `CYBERASTRYX_GOOGLE_CLIENT_ID`, `CYBERASTRYX_GOOGLE_CLIENT_SECRET` | API server | unset | The Google OAuth client for [Connecting Gmail](#connecting-gmail), instead of `google_client.json`. |
+| `CYBERASTRYX_PUBLIC_URL` | API server | `http://127.0.0.1:8000` | The API's address as browsers reach it. Google sends people back to `<this>/v1/gmail/callback`, which must be an authorised redirect URI. |
+| `CYBERASTRYX_GMAIL_POLL_SEC` | API server | `60` | How often connected Gmail accounts are checked for new mail to label. `0` turns labelling off. |
+| `CYBERASTRYX_TRUSTED_PROXIES` | API server | unset | Comma-separated addresses of a reverse proxy in front of the API, so the sign-in rate limit counts each visitor. |
 
 Two variables belonging to the libraries are also useful:
 
@@ -124,16 +181,18 @@ CYBERASTRYX_STATE_DIR=/var/lib/cyberastryx python spam_detection/api_server.py
 $env:CYBERASTRYX_STATE_DIR = "C:\cyberastryx-state"; python spam_detection\api_server.py
 ```
 
-Use the same value for `generate_key.py`, or the key it creates will land in a
-different place from where the server looks.
+Use the same value for `generate_key.py` and `manage_users.py`, or the key or
+account they create will land in a different place from where the server looks.
 
 ### Other settings
 
 | Setting | Where |
 |---|---|
-| Host, port, which model to serve | Command-line flags of `api_server.py` (`--host`, `--port`, `--model`) |
+| Host, port, which model to serve, open sign-up | Command-line flags of `api_server.py` (`--host`, `--port`, `--model`, `--open-signup`) |
 | Dataset path, hyperparameters, output paths | `spam_detection/src/config.py` |
-| API address, API key, n8n webhook address used by the site | The site's **Settings** page; stored in the browser |
+| API address used by the site | The site's **Settings** page; stored in the browser |
+| Website accounts and each account's inbox | **Admin → Users**, or `manage_users.py` |
+| Each person's Gmail | **Connect Gmail** in the Inbox Scanner; the server's Google client in `google_client.json` |
 | Gmail and API-key credentials used by the workflow | n8n's credential store |
 | Spam thresholds used by Gmail automation | The **If** node of the n8n workflow |
 
@@ -141,9 +200,12 @@ different place from where the server looks.
 
 No secret is read from an environment variable or stored in the repository.
 API keys live in `api_keys.json`, which is git-ignored; create them with
-`generate_key.py` (`--list` and `--revoke` manage them). Gmail access is held
-by n8n. With no API key created, the API accepts unauthenticated requests,
-which is meant for first-run development only.
+`generate_key.py` (`--list` and `--revoke` manage them). Website accounts live
+in `users.db`, also git-ignored, with scrypt-hashed passwords. Gmail
+connected on the site is held there too, encrypted with `gmail.key`; the
+server's Google client is in `google_client.json`. Both files are git-ignored.
+Gmail used by the n8n workflow is held by n8n. With no API key and no account created, the API accepts
+unauthenticated requests, which is meant for first-run development only.
 
 ## Training your own model
 
@@ -187,8 +249,22 @@ layouts (0 = legitimate, 1 = spam):
 | `full_text` | `label` | the shipped parquet |
 | `text` | `label` | `data/unified_dataset.csv` from `dataset_pipeline.py --merge` |
 
-Retraining replaces the served model. Before relying on a new one, compare it
-on labelled real mail and not only on its test score; see
+To teach it modern mail, label real emails with the **Spam / Not spam** buttons in
+the Inbox Scanner, or load a labelled file:
+
+```bash
+python feedback_loop.py --import-csv labelled.csv
+```
+
+The file has the columns `subject`, `from`, `snippet` and `true_label`, or `text`
+and `label` (0 = legitimate, 1 = spam). Emails in `emails.csv` and the samples
+are left out of training, because the quality gate tests against them.
+
+Retraining goes through a quality gate. The new model is scored on labelled
+real mail, and it replaces the served model only if it flags no more
+legitimate mail and catches no less spam. If it is refused, it stays in
+`outputs/models/baseline_bilstm.staging` and nothing changes; `--skip-gate`
+overrides this. See
 [What to expect from the model](#what-to-expect-from-the-model).
 
 ## Sample data and tests
@@ -208,9 +284,16 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-About 180 tests run the real API in-process against the trained model, in
-roughly 20 seconds. They cover text cleaning, every branch of the decision
-rule, API keys, authentication on every endpoint, input validation, edge-case
+The site, the extension and the n8n workflow file have their own tests:
+
+```bash
+cd web
+npm test
+```
+
+About 310 tests run the real API in-process against the trained model, in
+about a minute and a half. They cover text cleaning, every branch of the decision
+rule, API keys, website accounts, authentication on every endpoint, input validation, edge-case
 inputs and the sample file. The suite sets `CYBERASTRYX_STATE_DIR` to a
 temporary directory, so it never reads or writes your real keys or logs.
 
@@ -238,22 +321,36 @@ for the raw label and for the decision rule. Your own CSV needs the columns
 | POST | `/v1/chat/completions` | The same, in OpenAI's response format |
 | POST | `/v1/check-link`, `/v1/check-image` | Heuristic checks on a URL or an image |
 | GET | `/v1/stats`, `/v1/model`, `/v1/keys` | Dashboards: predictions, the served model, API keys |
+| POST/GET | `/auth/login`, `/auth/me`, `/admin/users`, … | Website sign-in and account management |
 | POST | `/feedback`, `/feedback/retrain` | Submit a correction; retrain on corrections |
 
-Everything except `/health` needs `Authorization: Bearer <key>` once a key
-exists. Full details are in
+Everything except `/health`, `/auth/config`, `/auth/login` and `/auth/register`
+needs `Authorization: Bearer <API key or session token>` once a key or an
+account exists. Account management, `/v1/keys` and retraining also need an
+API key or an admin account. Full details are in
 [`spam_detection/PRODUCTION_GUIDE.md`](spam_detection/PRODUCTION_GUIDE.md).
 
 ## What to expect from the model
 
-On the held-out test split of its training corpus the baseline BiLSTM scores:
+The served BiLSTM was trained on Enron- and TREC-era email plus modern mail:
+2024–26 spam and phishing, 2026 mailing-list mail, public newsletters and one
+person's own Gmail. On the held-out test split of the old corpus it scores:
 
 | Accuracy | Precision | Recall | F1 | ROC AUC |
 |---|---|---|---|---|
-| 99.47% | 99.52% | 99.57% | 0.9955 | 0.9996 |
+| 99.21% | 99.50% | 99.15% | 0.9932 | 0.9994 |
 
-That corpus is Enron- and TREC-era email. On a modern inbox the model's raw
-label flags a great deal of legitimate mail as spam, so the system does not
+What matters more is real, modern mail the model never saw:
+
+| Held-out mail | Previous model | This model |
+|---|---|---|
+| A person's own legitimate Gmail, labelled as spam by the rule | 14.9% | 0.4% |
+| The same mail, called spam by the raw label | 74.3% | 13.7% |
+| 2024–25 phishing (Nazario), acted on | 17.8% | 59.1% |
+| 2026 spam-trap mail (untroubled.org), acted on | 17.6% | 61.6% |
+| 2026 mailing-list mail and newsletters, acted on | 0–0.5% | 0% |
+
+The raw label still calls some legitimate mail spam, so the system does not
 act on it. An email is treated as spam only if the model says spam with at
 least 85% confidence and, where Gmail has already filed the message in a
 category, with a spam probability of at least 99%. Anything the model calls

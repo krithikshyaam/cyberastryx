@@ -6,7 +6,8 @@ By default each file sits where it always has, inside this project:
     api_keys.json, api_key_usage.json      spam_detection/
     feedback_store.jsonl, retrain_history.json, augmented_dataset.csv
                                            spam_detection/data/
-    predictions.jsonl                      spam_detection/outputs/monitoring/
+    predictions.jsonl, dashboard.html, predictions_export_*.csv
+                                           spam_detection/outputs/monitoring/
 
 Set the CYBERASTRYX_STATE_DIR environment variable to keep all of them in one
 directory of your choosing instead. That is what the test suite does, so tests

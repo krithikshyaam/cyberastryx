@@ -24,10 +24,14 @@ spam_detection/
 │
 ├── api_server.py                 ← OpenAI-compatible REST API
 ├── key_store.py                  ← api_keys.json + api_key_usage.json (shared)
+├── accounts.py                   ← website accounts and sessions (users.db)
 ├── state_paths.py                ← where runtime files go (CYBERASTRYX_STATE_DIR)
 ├── sample_data/                  ← synthetic emails for tests and demos
 ├── tests/                        ← pytest suite (python -m pytest)
 ├── generate_key.py               ← API key management
+├── manage_users.py               ← website account management (first admin)
+├── event_log.py                  ← what happened on the server (admin console)
+├── phishing_url_model.py         ← trained phishing-hostname classifier
 │
 ├── ── UPGRADES (new) ───────────────────────────────────────
 ├── dataset_pipeline.py    [U1]   ← Multi-dataset merger
@@ -316,8 +320,9 @@ python advanced_models.py --benchmark
 
 ## API Endpoints (complete list)
 
-Everything except `/health` requires `Authorization: Bearer <key>` (unless
-`api_keys.json` is empty, which runs the server open in dev mode).
+Everything except `/health` and the sign-in routes marked "no auth" requires
+`Authorization: Bearer <API key or session token>` (unless there are neither
+API keys nor accounts, which runs the server open in dev mode).
 
 | Method | Endpoint | Description |
 |---|---|---|
@@ -330,11 +335,61 @@ Everything except `/health` requires `Authorization: Bearer <key>` (unless
 | POST | /v1/check-image | Image heuristics + OCR (`{"image_url": ...}`) |
 | POST | /feedback | Submit a correction |
 | GET | /feedback/stats | Feedback statistics |
-| POST | /feedback/retrain | Start retraining in the background |
+| POST | /feedback/retrain | Start retraining in the background (admin) |
 | GET | /feedback/history | Retrain history |
 | GET | /v1/stats | Prediction-log summary for the web dashboards (`?days=30&recent=50`) |
 | GET | /v1/model | Served model, training corpus size, and test metrics for that exact model file |
-| GET | /v1/keys | List API keys, masked, with request counts |
+| GET | /v1/keys | List API keys, masked, with request counts (admin) |
+| GET | /auth/config | Whether any account exists and whether sign-up is open (no auth) |
+| POST | /auth/login | `{"email", "password", "remember"}` → `{"token", "user"}` (no auth) |
+| POST | /auth/register | Self sign-up, only with `--open-signup` (no auth) |
+| POST | /auth/logout | End the calling session |
+| GET | /auth/me | The signed-in account |
+| POST | /auth/password | `{"current_password", "new_password"}`; signs out your other sessions |
+| GET, POST | /admin/users | List accounts; create one `{"email", "name", "password", "role"}` (admin) |
+| PATCH, DELETE | /admin/users/{id} | Change `name`, `role`, `active`, `password`, `webhook_url`; delete (admin) |
+| GET | /v1/inbox/scan | Scan the signed-in account's inbox through its n8n webhook (`?limit=10&filter=INBOX`) |
+| GET | /v1/inbox/status | Whether this account has an inbox and n8n answers |
+| GET | /admin/logs | The event log (`?limit=200&level=WARN`) (admin) |
+| GET | /admin/notifications | Problems, finished retrains, a retrain falling due (admin) |
+
+"(admin)" means an admin session or an API key. A session token is sent the
+same way as a key: `Authorization: Bearer sess-…`.
+
+---
+
+## Deployment
+
+The defaults suit one machine: the API listens on `127.0.0.1`, and browsers may
+call it only from this machine.
+
+**To serve it to others,** keep the API on `127.0.0.1` and put a reverse proxy
+in front for HTTPS. For example, with Caddy:
+
+```
+spam.example.com {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+Then:
+
+- Serve the site's `web/dist` over HTTPS too, and list its address:
+  `CYBERASTRYX_ALLOWED_ORIGINS=https://app.example.com`.
+- Set `CYBERASTRYX_STATE_DIR` to a directory outside the source tree, and back it
+  up: it holds the accounts, keys and logs.
+- Run one server process. State is in files and SQLite, and the sign-in limits
+  are held in memory.
+- Keep n8n off the public internet, and require the webhook secret
+  (`N8N_INTEGRATION.md`).
+- Tell the API which address the proxy calls it from, so the sign-in rate limit
+  counts each visitor rather than the proxy:
+  `CYBERASTRYX_TRUSTED_PROXIES=127.0.0.1`. The API then reads the visitor from
+  `X-Forwarded-For`, which Caddy sets, and believes that header from no one
+  else.
+
+`--host 0.0.0.0` exposes the API over plain HTTP, passwords included. Use it only
+on a network you trust, such as when n8n runs in Docker.
 
 ---
 

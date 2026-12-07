@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import ipaddress
 import json
 import math
 import re
@@ -54,6 +55,7 @@ warnings.filterwarnings("ignore", message=".*chardet.*")
 warnings.filterwarnings("ignore", message=".*charset_normalizer.*")
 
 import requests
+from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from PIL import Image
 
@@ -67,12 +69,98 @@ MAX_IMAGE_SIDE   = 2400       # pixels — cap before visual analysis
 OCR_TARGET_WIDTH = 2000       # upscale small images to this width for OCR
 MIN_OCR_CONF     = 55         # minimum Tesseract confidence to count a word
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Fetching only public addresses
+# ─────────────────────────────────────────────────────────────────────────────
+# Run behind the API, these checks fetch whatever address a caller sends, from
+# the API's own machine. Without a guard that reaches this machine's other
+# services (n8n on localhost:5678, the API itself) and the local network, and
+# a redirect from a public page could lead there too.
+
+class BlockedAddressError(requests.exceptions.InvalidURL):
+    """The address points at this machine or a private network."""
+
+
+def address_problem(url: str) -> Optional[str]:
+    """Why a server must not fetch url, or None if it may."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return "That is not a valid address."
+    if parts.scheme not in ("http", "https"):
+        return "Only http:// and https:// addresses can be checked."
+    if not parts.hostname:
+        return "The address has no host name."
+    try:
+        infos = socket.getaddrinfo(parts.hostname, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError, OSError):
+        return None     # does not resolve: the fetch fails, and the checker scores that
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            return "Addresses on this machine or a private network cannot be checked."
+    return None
+
+
+class _PublicOnlyAdapter(HTTPAdapter):
+    """Refuses each request, redirects included, whose host is not public."""
+
+    def send(self, request, **kwargs):
+        problem = address_problem(request.url)
+        if problem:
+            raise BlockedAddressError(problem)
+        return super().send(request, **kwargs)
+
+
+def _new_session(public_only: bool) -> requests.Session:
+    session = requests.Session()
+    if public_only:
+        adapter = _PublicOnlyAdapter()
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+    return session
+
+
 # Known URL shorteners
 URL_SHORTENERS = {
     "bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd",
     "buff.ly", "adf.ly", "tiny.cc", "rb.gy", "cutt.ly", "shorturl.at",
     "rebrand.ly", "bl.ink", "short.io", "clickmeter.com", "su.pr",
 }
+
+# Free hosting and IPFS gateways that phishing kits are put on. Measured, not
+# guessed: in the Nazario phishing corpus about one email in six from 2024-25
+# links to one of these, and none of 3,043 legitimate 2026 mailing-list emails
+# does. docs.google.com, amazonaws.com and github.io are left out on purpose:
+# legitimate mail links to them often. Weight 25 for hosts with no common
+# legitimate use in mail, 15 for those small sites also use.
+FREE_HOSTS = {
+    **dict.fromkeys([
+        "ipfs.io", "dweb.link", "r2.dev", "glitch.me", "pages.dev", "workers.dev",
+        "firebasestorage.googleapis.com", "000webhostapp.com", "duckdns.org",
+        "weeblysite.com", "repl.co", "trycloudflare.com", "ngrok-free.app", "ngrok.io",
+    ], 25),
+    **dict.fromkeys([
+        "vercel.app", "netlify.app", "storage.googleapis.com", "sites.google.com",
+        "appspot.com", "web.app", "firebaseapp.com", "godaddysites.com",
+        "square.site", "wixsite.com",
+    ], 15),
+}
+
+
+def free_host(domain: str, path: str = "") -> Optional[tuple[str, int]]:
+    """The free-hosting platform a link points at, with its weight, or None."""
+    domain = domain.split(":")[0]
+    for host, weight in FREE_HOSTS.items():
+        if domain == host or domain.endswith("." + host):
+            return host, weight
+    if path.startswith(("/ipfs/", "/ipns/")):
+        return "an IPFS gateway", 25
+    return None
+
 
 # Suspicious TLDs commonly abused in spam / phishing
 SUSPICIOUS_TLDS = {
@@ -243,9 +331,10 @@ class URLChecker:
     [L3] Phishing brand-mismatch detection
     """
 
-    def __init__(self, predictor: Optional[_LazyPredictor] = None):
+    def __init__(self, predictor: Optional[_LazyPredictor] = None, public_only: bool = False):
         self.predictor = predictor
-        self._session = requests.Session()
+        self._session = _new_session(public_only)
+        self._url_model = False     # loaded on first use; None if not trained
         self._session.headers.update({
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -265,7 +354,7 @@ class URLChecker:
         details: dict = {}
 
         parsed = urllib.parse.urlparse(url)
-        domain = parsed.netloc.lower().lstrip("www.")
+        domain = parsed.netloc.lower().removeprefix("www.")
         path   = parsed.path
         query  = parsed.query
 
@@ -300,6 +389,11 @@ class URLChecker:
             signals.append({"signal": "url_shortener", "weight": 15,
                             "description": f"'{domain}' is a URL shortener — hides true destination"})
             details["is_shortener"] = True
+
+        hosted = free_host(domain, path)
+        if hosted:
+            signals.append({"signal": "free_hosting_link", "weight": hosted[1],
+                            "description": f"Link points at {hosted[0]}, free hosting that phishing pages are often put on"})
 
         # Excessive subdomains (e.g. paypal.com.verify.evil.xyz)
         parts = domain.split(".")
@@ -398,6 +492,28 @@ class URLChecker:
             details["error"] = str(e)[:120]
             final_url = url
         return final_url, chain, details
+
+    # ── [L4] Trained hostname classifier ──────────────────────────────────────
+
+    def score_hostname(self, url: str, details: dict) -> list[dict]:
+        """One signal from phishing_url_model.py, when it is trained and sure."""
+        if self._url_model is False:
+            from phishing_url_model import PhishingUrlModel
+            self._url_model = PhishingUrlModel.load()
+        if self._url_model is None:
+            return []
+        score = self._url_model.score(url)
+        if score is None:
+            return []
+        details["hostname_phishing_score"] = round(score, 3)
+        from phishing_url_model import SIGNAL_THRESHOLD
+        if score < SIGNAL_THRESHOLD:
+            return []
+        return [{
+            "signal":      "hostname_model_phishing",
+            "weight":      25,
+            "description": f"Trained classifier: this hostname looks like phishing ({score:.0%})",
+        }]
 
     # ── [L2] Page content + spam classifier ───────────────────────────────────
 
@@ -516,7 +632,7 @@ class URLChecker:
         """
         signals = []
         parsed = urllib.parse.urlparse(final_url)
-        actual_domain = parsed.netloc.lower().lstrip("www.")
+        actual_domain = parsed.netloc.lower().removeprefix("www.")
 
         title = (page_details.get("page_title") or "").lower()
         text_sample = str(page_details.get("classifier", {}).get("label", "")).lower()
@@ -594,6 +710,10 @@ class URLChecker:
         for s in phishing_signals:
             result.add_signal(s["signal"], s["weight"], s["description"])
 
+        # [L4] Trained hostname classifier
+        for s in self.score_hostname(final_url, result.details):
+            result.add_signal(s["signal"], s["weight"], s["description"])
+
         result.finalize_verdict()
         return result
 
@@ -608,8 +728,11 @@ class ImageChecker:
     [I2] Visual spam signals (color palette, layout urgency cues)
     """
 
-    def __init__(self, predictor: Optional[_LazyPredictor] = None):
+    def __init__(self, predictor: Optional[_LazyPredictor] = None, public_only: bool = False):
         self.predictor = predictor
+        # public_only also refuses local file paths, which the CLI accepts.
+        self.public_only = public_only
+        self._session = _new_session(public_only)
 
     # ── Load image from path or URL ───────────────────────────────────────────
 
@@ -624,9 +747,11 @@ class ImageChecker:
                 "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
                 "Referer": "https://www.google.com/",
             }
-            resp = requests.get(source, timeout=REQUEST_TIMEOUT, headers=headers)
+            resp = self._session.get(source, timeout=REQUEST_TIMEOUT, headers=headers)
             resp.raise_for_status()
             img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+        elif self.public_only:
+            raise BlockedAddressError("Only http:// and https:// image addresses can be checked.")
         else:
             img = Image.open(source).convert("RGB")
         # Only cap extremely large images to avoid memory issues
@@ -1046,10 +1171,11 @@ class LinkImageChecker:
         print(result.to_dict())
     """
 
-    def __init__(self, model_type: str = "baseline", use_model: bool = True):
+    def __init__(self, model_type: str = "baseline", use_model: bool = True, public_only: bool = False):
+        """public_only: fetch only public http(s) addresses (set by the API server)."""
         predictor = _LazyPredictor(model_type) if use_model else None
-        self.url_checker   = URLChecker(predictor)
-        self.image_checker = ImageChecker(predictor)
+        self.url_checker   = URLChecker(predictor, public_only)
+        self.image_checker = ImageChecker(predictor, public_only)
 
     def check_url(self, url: str) -> CheckResult:
         return self.url_checker.check(url)

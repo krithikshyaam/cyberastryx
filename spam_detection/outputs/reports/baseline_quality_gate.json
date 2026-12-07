@@ -1,0 +1,32 @@
+{
+  "passed": true,
+  "reasons": [],
+  "candidate": {
+    "inbox": {
+      "legit_archived": 0,
+      "legit_total": 20,
+      "spam_caught": 10,
+      "spam_total": 10
+    },
+    "samples": {
+      "legit_archived": 0,
+      "legit_total": 10,
+      "spam_caught": 8,
+      "spam_total": 8
+    }
+  },
+  "served": {
+    "inbox": {
+      "legit_archived": 0,
+      "legit_total": 20,
+      "spam_caught": 10,
+      "spam_total": 10
+    },
+    "samples": {
+      "legit_archived": 0,
+      "legit_total": 10,
+      "spam_caught": 8,
+      "spam_total": 8
+    }
+  }
+}

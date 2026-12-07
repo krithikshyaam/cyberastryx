@@ -17,9 +17,15 @@ import tempfile
 _STATE_DIR = tempfile.mkdtemp(prefix="cyberastryx-tests-")
 os.environ["CYBERASTRYX_STATE_DIR"] = _STATE_DIR
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+# No background Gmail labelling: tests run passes themselves (test_gmail.py).
+os.environ["CYBERASTRYX_GMAIL_POLL_SEC"] = "0"
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_DIR)
+
+# TensorFlow before pandas: on some Windows installs, loading pandas first
+# makes TensorFlow's native DLL fail to initialise and every test errors out.
+import tensorflow  # noqa: F401
 
 import pandas as pd
 import pytest
@@ -62,11 +68,19 @@ def client(api_server):
 
 @pytest.fixture(autouse=True)
 def no_api_keys():
-    """Every test starts with an empty key store, i.e. the API open in dev mode."""
-    for path in (key_store.API_KEYS_FILE, key_store.USAGE_FILE):
+    """
+    Every test starts with an empty key store and no website accounts, i.e.
+    the API open in dev mode.
+    """
+    import accounts
+    import event_log
+
+    for path in (key_store.API_KEYS_FILE, key_store.USAGE_FILE, accounts.USERS_DB, event_log.EVENTS_FILE):
         if os.path.exists(path):
             os.remove(path)
     key_store._usage = None
+    accounts._failures.clear()
+    accounts._attempts.clear()
     yield
 
 

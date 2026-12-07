@@ -59,7 +59,7 @@ const FEATURES = [
   {
     icon: Lock,
     title: "Gmail Automation",
-    desc: "An n8n workflow archives spam as it arrives and scans your inbox on demand. Your mail never leaves your machine.",
+    desc: "An n8n workflow labels spam as it arrives and scans your inbox on demand. Your mail never leaves your machine.",
     color: "from-emerald-500/20 to-emerald-600/10",
     border: "border-emerald-500/20",
   },

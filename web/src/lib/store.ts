@@ -3,7 +3,7 @@ import { useSyncExternalStore } from "react";
 /**
  * A value kept in localStorage and shared by every component that reads it.
  * Everything the site remembers lives in this browser only: connection
- * settings, the demo session, and the analysis history.
+ * settings, the signed-in session, and the analysis history.
  */
 export function createStore<T>(key: string, fallback: T) {
   const listeners = new Set<() => void>();

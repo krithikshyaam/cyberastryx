@@ -26,6 +26,7 @@ Usage:
     python feedback_loop.py --retrain         # retrain if the thresholds are met
     python feedback_loop.py --retrain --force # retrain now regardless
     python feedback_loop.py --retrain --min 10  # retrain if >= 10 samples
+    python feedback_loop.py --import-csv labelled.csv  # load labelled mail
 """
 
 import os
@@ -39,12 +40,18 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+# TensorFlow before pandas: on some Windows installs, loading pandas first
+# makes TensorFlow's native DLL fail to initialise.
+import tensorflow  # noqa: F401
+
 import pandas as pd
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src import config
+from src.quality_gate import QualityGateRejected, holdout_prefixes
 from state_paths import state_path
+import event_log
 
 log = logging.getLogger("feedback")
 logging.basicConfig(
@@ -193,6 +200,13 @@ class DatasetAugmenter:
         base["source"]    = "base"
         base["was_wrong"] = False
 
+        # Labelling the inbox can reach the emails the quality gate judges by.
+        holdout = holdout_prefixes()
+        usable = [r for r in feedback_records if not r["text"].startswith(holdout)]
+        if len(usable) < len(feedback_records):
+            log.info(f"Left {len(feedback_records) - len(usable)} corrections out: they are quality-gate test emails")
+        feedback_records = usable
+
         if feedback_records:
             fb = pd.DataFrame(feedback_records).rename(columns={"correct_label": "label"})
             fb = fb.drop_duplicates(subset=["text"], keep="last")   # latest correction wins
@@ -218,6 +232,61 @@ class DatasetAugmenter:
             log.info(f"Upsampled {len(wrong)} wrong predictions x{wrong_upsample} in train split")
 
         return (train_df, val_df, test_df), len(augmented)
+
+
+# ── Bulk import ───────────────────────────────────────────────────────────────
+
+def import_csv(path: str, predict=None) -> dict:
+    """
+    Load a labelled file into the corrections, for the next retrain.
+
+    Columns: subject, from, snippet, true_label (as emails.csv), or text, label.
+    Labels are 0 = legitimate, 1 = spam. Each row is scored by the served model,
+    so a wrong prediction counts as one. Rows already stored, rows without text
+    and the quality gate's own test emails are skipped.
+
+    predict: replaces the served model's predict_batch (for tests).
+    """
+    from evaluate_classifier_api import build_email_text
+
+    df = pd.read_csv(path, keep_default_na=False)
+    if {"subject", "from", "snippet", "true_label"} <= set(df.columns):
+        texts, labels = df.apply(build_email_text, axis=1).tolist(), df["true_label"].tolist()
+    elif {"text", "label"} <= set(df.columns):
+        texts, labels = df["text"].astype(str).tolist(), df["label"].tolist()
+    else:
+        raise ValueError("The CSV needs subject, from, snippet and true_label columns, or text and label.")
+
+    bad = [i + 2 for i, label in enumerate(labels) if str(label).strip() not in ("0", "1")]
+    if bad:
+        raise ValueError(f"Labels must be 0 or 1. Check line(s) {bad[:10]}.")
+
+    store = FeedbackStore()
+    known = {r["id"] for r in store.load_all()}
+    holdout = holdout_prefixes()
+    counts = {"imported": 0, "wrong": 0, "duplicates": 0, "gate_test_emails": 0, "empty": 0}
+    rows = []
+    for text, label in zip(texts, labels):
+        if not text.strip():
+            counts["empty"] += 1
+        elif text.startswith(holdout):
+            counts["gate_test_emails"] += 1
+        elif hashlib.md5(text.encode()).hexdigest()[:12] in known:
+            counts["duplicates"] += 1
+        else:
+            known.add(hashlib.md5(text.encode()).hexdigest()[:12])
+            rows.append((text, int(label)))
+
+    if rows:
+        if predict is None:
+            from src.predict import SpamPredictor
+            predict = SpamPredictor("baseline").predict_batch
+        for (text, label), result in zip(rows, predict([t for t, _ in rows])):
+            predicted = 1 if result["label"] == "SPAM" else 0
+            store.add(text, label, predicted, confidence=result["confidence"], source="import")
+            counts["imported"] += 1
+            counts["wrong"] += int(predicted != label)
+    return counts
 
 
 # ── Retraining Manager ────────────────────────────────────────────────────────
@@ -313,6 +382,12 @@ class RetrainManager:
             })
             log.info(f"Retrain complete in {elapsed:.0f}s — metrics: {metrics}")
 
+        except QualityGateRejected as e:
+            # Corrections stay pending: they were not learned by a served model.
+            result["status"] = "rejected"
+            result["reason"] = str(e)
+            log.warning(f"Retrain rejected by the quality gate: {e}")
+
         except Exception as e:
             result["status"] = "failed"
             result["error"]  = str(e)
@@ -332,6 +407,13 @@ class RetrainManager:
         }
 
     def _log_retrain(self, result: dict):
+        status = result["status"]
+        if status == "success":
+            m = result.get("metrics", {})
+            event_log.record("INFO", "retrain", f"Retrain finished: {result['model_type']}, test accuracy {m.get('accuracy')}")
+        else:
+            level = "WARN" if status == "rejected" else "ERROR"
+            event_log.record(level, "retrain", f"Retrain {status}: {result.get('error') or result.get('reason', '')}")
         history = []
         if RETRAIN_LOG.exists():
             with open(RETRAIN_LOG, encoding="utf-8") as f:
@@ -372,7 +454,7 @@ class RetrainManager:
 
 # ── FastAPI endpoints (mounted by api_server.py) ──────────────────────────────
 
-def get_feedback_router(on_feedback=None, on_retrained=None):
+def get_feedback_router(on_feedback=None, on_retrained=None, require_admin=None):
     """
     Returns a FastAPI router with the /feedback endpoints.
 
@@ -380,12 +462,14 @@ def get_feedback_router(on_feedback=None, on_retrained=None):
     training data, so they must never be open.
 
     Args:
-        on_feedback : called as on_feedback(email_id, "HAM"|"SPAM") after a
-                      correction is stored, so prediction logs can be joined
-        on_retrained: called as on_retrained(model_type) after a successful
-                      retrain, so the server can load the new weights
+        on_feedback  : called as on_feedback(email_id, "HAM"|"SPAM") after a
+                       correction is stored, so prediction logs can be joined
+        on_retrained : called as on_retrained(model_type) after a successful
+                       retrain, so the server can load the new weights
+        require_admin: a FastAPI dependency added to POST /retrain only, since
+                       retraining replaces the model everyone is served
     """
-    from fastapi import APIRouter, HTTPException
+    from fastapi import APIRouter, Depends, HTTPException
     from pydantic import BaseModel
 
     router  = APIRouter(prefix="/feedback", tags=["feedback"])
@@ -427,7 +511,7 @@ def get_feedback_router(on_feedback=None, on_retrained=None):
     def feedback_stats():
         return store.get_stats()
 
-    @router.post("/retrain")
+    @router.post("/retrain", dependencies=[Depends(require_admin)] if require_admin else [])
     def trigger_retrain(model_type: str = "baseline", force: bool = False):
         """
         Start a retrain in the background and return immediately — training
@@ -477,9 +561,16 @@ if __name__ == "__main__":
     parser.add_argument("--model",   default="baseline", choices=["baseline", "transformer"])
     parser.add_argument("--min",     type=int, default=0, help="Min feedback samples to retrain")
     parser.add_argument("--add-test", action="store_true", help="Add a test feedback record")
+    parser.add_argument("--import-csv", metavar="FILE", help="Load a labelled CSV into the corrections")
     args = parser.parse_args()
 
     manager = RetrainManager()
+
+    if args.import_csv:
+        try:
+            print(json.dumps(import_csv(args.import_csv), indent=2))
+        except (OSError, ValueError) as e:
+            sys.exit(f"Could not import: {e}")
 
     if args.add_test:
         store = FeedbackStore()

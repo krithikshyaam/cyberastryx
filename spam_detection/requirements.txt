@@ -1,4 +1,5 @@
 tensorflow>=2.16.0
+keras>=3.10          # the checked-in best_model.keras was saved with 3.10.0
 transformers>=5.0.0
 torch
 scikit-learn

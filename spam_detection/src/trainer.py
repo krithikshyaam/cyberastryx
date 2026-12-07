@@ -8,13 +8,15 @@ Usage:
 """
 
 import os
+import shutil
+import time
 import argparse
 import numpy as np
 import tensorflow as tf
-from src import config
+from src import config, quality_gate
 from src.data_loader import load_dataset, split_dataset, compute_weights
 from src.preprocessor import SpamTokenizer
-from src.models.baseline_model import build_bilstm_model, get_baseline_callbacks
+from src.models.baseline_model import build_bilstm_model, get_baseline_callbacks, load_baseline_model
 from src.evaluator import evaluate_model, plot_training_history
 from src.model_info import save_metrics
 
@@ -33,16 +35,21 @@ def setup_gpu():
 # Stage 1: BiLSTM Baseline
 # ─────────────────────────────────────────────
 
-def train_baseline(splits=None):
+def train_baseline(splits=None, gate: bool = True):
     """
     Train the BiLSTM and save it over the served model.
 
     Args:
         splits: optional (train_df, val_df, test_df); defaults to a split of
                 config.DATA_PATH. feedback_loop.py passes augmented splits.
+        gate  : refuse to install a model that does worse on real mail than the
+                served one (src/quality_gate.py). It stays in the .staging folder.
 
     Returns:
         (y_test, y_pred_prob) for the test split.
+
+    Raises:
+        quality_gate.QualityGateRejected: the new model was not installed.
     """
     print("\n" + "="*55)
     print("  STAGE 1: BiLSTM Baseline Training")
@@ -51,9 +58,17 @@ def train_baseline(splits=None):
     train_df, val_df, test_df = splits or split_dataset(load_dataset())
     class_weights = compute_weights(train_df["label"].values) if config.USE_CLASS_WEIGHTS else None
 
+    # Train into a staging folder. The tokenizer and the model must always be
+    # replaced together: a new vocabulary with the old weights (a retrain that
+    # failed or was stopped midway) gives wrong answers with no error at all.
+    stage = config.BASELINE_MODEL_PATH + ".staging"
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage)
+    stage_tokenizer = os.path.join(stage, os.path.basename(config.TOKENIZER_PATH))
+
     tokenizer = SpamTokenizer()
     tokenizer.fit(train_df["text"])
-    tokenizer.save()
+    tokenizer.save(stage_tokenizer)
 
     X_train = tokenizer.encode(train_df["text"])
     X_val   = tokenizer.encode(val_df["text"])
@@ -63,8 +78,7 @@ def train_baseline(splits=None):
     y_test  = test_df["label"].values
 
     model = build_bilstm_model(vocab_size=tokenizer.vocab_size)
-    os.makedirs(config.BASELINE_MODEL_PATH, exist_ok=True)
-    callbacks = get_baseline_callbacks(config.BASELINE_MODEL_PATH)
+    callbacks = get_baseline_callbacks(stage)
 
     cfg = config.BASELINE
     history = model.fit(
@@ -80,14 +94,55 @@ def train_baseline(splits=None):
     print("\n" + "="*55)
     print("  BASELINE — TEST EVALUATION")
     print("="*55)
+    # Score the checkpoint file, which is what will be served, rather than
+    # whatever weights training left in memory.
+    model = load_baseline_model(stage)
     y_pred_prob = model.predict(X_test, batch_size=256).flatten()
     y_pred = (y_pred_prob > 0.5).astype(int)
+    # Before the reports: a refused model must not overwrite the served one's plots.
+    if gate:
+        report = quality_gate.check(stage, stage_tokenizer)
+        print(f"Quality gate passed: {report['candidate']}")
     evaluate_model(y_test, y_pred, y_pred_prob, model_name="BiLSTM Baseline")
-    save_metrics("baseline", y_test, y_pred_prob)
+
+    _install_baseline(stage, stage_tokenizer)
+    save_metrics("baseline", y_test, y_pred_prob)   # fingerprints the installed file
     plot_training_history(history, save_path=f"{config.REPORTS_DIR}/baseline_training.png")
 
     print(f"\n✓ Baseline model saved -> {config.BASELINE_MODEL_PATH}")
     return y_test, y_pred_prob
+
+
+def _install_baseline(stage: str, stage_tokenizer: str):
+    """Move a finished model and its tokenizer from staging over the served ones."""
+    os.makedirs(config.BASELINE_MODEL_PATH, exist_ok=True)
+    moves = [
+        (os.path.join(stage, "best_model.keras"), os.path.join(config.BASELINE_MODEL_PATH, "best_model.keras")),
+        (stage_tokenizer, config.TOKENIZER_PATH),
+    ]
+    for src, dst in moves:
+        # On Windows the swap fails while anything (OneDrive sync, antivirus)
+        # has the target open for a moment; that passes, so retry briefly.
+        for attempt in range(50):
+            try:
+                os.replace(src, dst)
+                break
+            except PermissionError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.1)
+    shutil.rmtree(stage, ignore_errors=True)
+
+
+def _install_transformer(stage: str):
+    """Swap a staged BERT folder in for the installed one."""
+    target = config.TRANSFORMER_MODEL_PATH
+    old = target + ".old"
+    shutil.rmtree(old, ignore_errors=True)
+    if os.path.exists(target):
+        os.replace(target, old)
+    os.replace(stage, target)
+    shutil.rmtree(old, ignore_errors=True)
 
 
 # ─────────────────────────────────────────────
@@ -212,25 +267,32 @@ def fine_tune_transformer(
     return np.array(all_labels), np.array(all_probs)
 
 
-def train_transformer(splits=None):
+def train_transformer(splits=None, gate: bool = True):
     """
-    Fine-tune BERT and save the best epoch to config.TRANSFORMER_MODEL_PATH.
+    Fine-tune BERT and install the best epoch at config.TRANSFORMER_MODEL_PATH.
 
     Args:
         splits: optional (train_df, val_df, test_df); defaults to a split of
                 config.DATA_PATH.
+        gate  : refuse to install a model that does worse on real mail than the
+                installed one (src/quality_gate.py). It stays in the .staging folder.
 
     Returns:
         (y_test, y_pred_prob) for the test split.
+
+    Raises:
+        quality_gate.QualityGateRejected: the new model was not installed.
     """
     print("\n" + "="*55)
     print(f"  STAGE 2: BERT Fine-tuning (PyTorch)")
     print("="*55)
 
+    stage = config.TRANSFORMER_MODEL_PATH + ".staging"
+    shutil.rmtree(stage, ignore_errors=True)
     cfg = config.TRANSFORMER
     y_test, y_pred_prob = fine_tune_transformer(
         model_name=cfg["model_name"],
-        save_path=config.TRANSFORMER_MODEL_PATH,
+        save_path=stage,
         splits=splits or split_dataset(load_dataset()),
         max_length=cfg["max_length"],
         batch_size=cfg["batch_size"],
@@ -238,6 +300,10 @@ def train_transformer(splits=None):
         epochs=cfg["epochs"],
         patience=cfg["patience"],
     )
+    if gate:
+        report = quality_gate.check_transformer(stage)
+        print(f"Quality gate passed: {report['candidate']}")
+    _install_transformer(stage)
     evaluate_model(y_test, (y_pred_prob > 0.5).astype(int), y_pred_prob, model_name="BERT")
     save_metrics("transformer", y_test, y_pred_prob)
     print(f"\n✓ BERT model saved -> {config.TRANSFORMER_MODEL_PATH}")
@@ -251,12 +317,24 @@ def train_transformer(splits=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train spam detection model")
     parser.add_argument("--model", choices=["baseline", "transformer"], default="baseline")
+    parser.add_argument("--skip-gate", action="store_true",
+                        help="Install the new model even if it does worse on real mail than the installed one")
     args = parser.parse_args()
 
     setup_gpu()
     os.makedirs(config.REPORTS_DIR, exist_ok=True)
 
     if args.model == "baseline":
-        train_baseline()
+        try:
+            train_baseline(gate=not args.skip_gate)
+        except quality_gate.QualityGateRejected as e:
+            print(f"\nNOT INSTALLED: {e}")
+            print(f"The served model is unchanged. The new one is in {config.BASELINE_MODEL_PATH}.staging")
+            raise SystemExit(1)
     else:
-        train_transformer()
+        try:
+            train_transformer(gate=not args.skip_gate)
+        except quality_gate.QualityGateRejected as e:
+            print(f"\nNOT INSTALLED: {e}")
+            print(f"The installed model is unchanged. The new one is in {config.TRANSFORMER_MODEL_PATH}.staging")
+            raise SystemExit(1)

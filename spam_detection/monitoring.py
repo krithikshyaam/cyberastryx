@@ -18,7 +18,6 @@ Usage:
 import os
 import sys
 import json
-import time
 import argparse
 import logging
 import threading
@@ -37,8 +36,7 @@ log = logging.getLogger("monitoring")
 # ── Paths ─────────────────────────────────────────────────────────────────────
 LOG_DIR       = Path(__file__).resolve().parent / "outputs" / "monitoring"
 PRED_LOG      = Path(state_path(LOG_DIR / "predictions.jsonl"))
-DAILY_LOG     = LOG_DIR / "daily_stats.json"
-DASHBOARD_HTML= LOG_DIR / "dashboard.html"
+DASHBOARD_HTML= Path(state_path(LOG_DIR / "dashboard.html"))
 
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -66,6 +64,7 @@ class PredictionLogger:
         response_ms   : float = 0.0,
         email_id      : str = "",
         correct_label : Optional[str] = None,   # filled in after feedback
+        user_id       : Optional[int] = None,   # the website account it counts for
     ):
         record = {
             "ts"           : datetime.utcnow().isoformat() + "Z",
@@ -78,6 +77,7 @@ class PredictionLogger:
             "text_len"     : len(text),
             "correct_label": correct_label,
             "was_correct"  : (correct_label == label) if correct_label else None,
+            "user_id"      : user_id,
         }
         with _log_lock, open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
@@ -141,8 +141,8 @@ class PredictionLogger:
 # ── Stats Computer ────────────────────────────────────────────────────────────
 
 class MonitoringStats:
-    def __init__(self):
-        self.logger = PredictionLogger()
+    def __init__(self, logger: Optional[PredictionLogger] = None):
+        self.logger = logger or PredictionLogger()
 
     def compute(self, days: int = 30) -> dict:
         df = self.logger.load(days=days)
@@ -166,13 +166,16 @@ class MonitoringStats:
         # Accuracy (only where ground truth is known)
         labelled = df[df.was_correct.notna()]
         if len(labelled) > 0:
+            # was_correct mixes None and bools, so pandas holds it as object;
+            # ~ on an object column is bitwise (~True == -2), not a negation.
+            correct = labelled.was_correct.astype(bool)
             stats["labelled_count"]   = len(labelled)
-            stats["accuracy"]         = round(float(labelled.was_correct.mean()), 4)
+            stats["accuracy"]         = round(float(correct.mean()), 4)
             stats["false_positive_rate"] = round(
-                float(((labelled.label=="SPAM") & (~labelled.was_correct)).sum() / max(1, (labelled.label=="SPAM").sum())), 4
+                float(((labelled.label=="SPAM") & ~correct).sum() / max(1, (labelled.label=="SPAM").sum())), 4
             )
             stats["false_negative_rate"] = round(
-                float(((labelled.label=="HAM") & (~labelled.was_correct)).sum() / max(1, (labelled.label=="HAM").sum())), 4
+                float(((labelled.label=="HAM") & ~correct).sum() / max(1, (labelled.label=="HAM").sum())), 4
             )
 
         # Confidence distribution buckets
@@ -205,14 +208,19 @@ class MonitoringStats:
 
         return stats
 
-    def dashboard(self, days: int = 30, recent: int = 50) -> dict:
+    def dashboard(self, days: int = 30, recent: int = 50, user_id: Optional[int] = None) -> dict:
         """
         The prediction log summarised for the web dashboards: totals, a
         zero-filled daily series, the confidence distribution, and the most
         recent predictions. Always the same shape, including when the log is
         empty, so the page does not need a separate empty case per chart.
+
+        user_id limits it to one account's predictions; None means all of them.
         """
         df = self.logger.load(days=days)
+        if user_id is not None and not df.empty:
+            # Lines logged before accounts have no user_id and belong to no one.
+            df = df[df["user_id"] == user_id] if "user_id" in df else df.iloc[0:0]
         bucket_labels = ["<60%", "60-70%", "70-80%", "80-90%", "90-100%"]
 
         today = datetime.utcnow().date()
@@ -452,7 +460,7 @@ new Chart(confCtx, {{
 </body>
 </html>"""
 
-    with open(output, "w") as f:
+    with open(output, "w", encoding="utf-8") as f:
         f.write(html)
     print(f"Dashboard generated → {output}")
     print(f"Open in browser:     file://{output.absolute()}")
@@ -513,6 +521,13 @@ def seed_demo_logs(n: int = 200):
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    # The reports print arrows and block characters; on Windows with output
+    # piped or redirected, stdout is cp1252 and they raised mid-report. Degrade
+    # them rather than crash (as src/__init__.py does for training).
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(description="Monitoring dashboard")
     parser.add_argument("--dashboard", action="store_true", help="Generate HTML dashboard")
     parser.add_argument("--report",    action="store_true", help="Print text report")
@@ -537,9 +552,10 @@ if __name__ == "__main__":
 
     if args.export:
         df = PredictionLogger().load(days=args.days)
-        out = LOG_DIR / f"predictions_export_{datetime.now().strftime('%Y%m%d')}.csv"
+        out = Path(state_path(LOG_DIR / f"predictions_export_{datetime.now().strftime('%Y%m%d')}.csv"))
         df.to_csv(out, index=False)
         print(f"Exported {len(df):,} records → {out}")
 
-    if not any(vars(args).values()):
+    # --days always has a value, so only the action flags decide this.
+    if not (args.dashboard or args.report or args.stats or args.export or args.seed_demo):
         parser.print_help()

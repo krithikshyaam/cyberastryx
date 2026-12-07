@@ -111,8 +111,12 @@ def is_active(record: dict) -> bool:
     return record.get("active", True)
 
 
-def generate_api_key(name: str = "default") -> str:
-    """Generate and persist a new API key."""
+def generate_api_key(name: str = "default", user_id: int = None) -> str:
+    """
+    Generate and persist a new API key. With user_id the key belongs to that
+    website account: it is for that person's n8n workflow, its predictions
+    count as theirs, and it has none of an unowned key's admin rights.
+    """
     with keys_lock:
         keys = load_api_keys()
         new_key = "sk-spam-" + uuid.uuid4().hex[:32]
@@ -121,9 +125,25 @@ def generate_api_key(name: str = "default") -> str:
             "created" : datetime.utcnow().isoformat() + "Z",
             "active"  : True,
         }
+        if user_id is not None:
+            keys[new_key]["user_id"] = user_id
         if not save_api_keys(keys):
             raise OSError(f"Could not write {API_KEYS_FILE}; key was not saved.")
     return new_key
+
+
+def assign_key_owner(name: str, user_id: int) -> bool:
+    """Give the key with this name to a website account. False if there is none."""
+    with keys_lock:
+        keys = load_api_keys()
+        matches = [record for record in keys.values() if record.get("name") == name]
+        if not matches:
+            return False
+        for record in matches:
+            record["user_id"] = user_id
+        if not save_api_keys(keys):
+            raise OSError(f"Could not write {API_KEYS_FILE}; the key was not assigned.")
+    return True
 
 
 def revoke_api_key(key: str):

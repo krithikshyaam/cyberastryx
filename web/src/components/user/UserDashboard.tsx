@@ -12,8 +12,8 @@ import {
   CartesianGrid, Tooltip, ResponsiveContainer, Legend, AreaChart, Area,
 } from "recharts";
 import {
-  api, scanInbox, isN8nUp, errorMessage,
-  type Classification, type CheckResult, type ScannedEmail, type Stats,
+  api, isN8nUp, errorMessage, signOut,
+  type Classification, type CheckResult, type GmailStatus, type ScannedEmail, type Stats,
 } from "../../lib/api";
 import { history, toCsv, download, timeAgo, formatDateTime, pct, type HistoryEntry } from "../../lib/history";
 import { settings, session, initials, DEFAULT_SETTINGS } from "../../lib/settings";
@@ -87,7 +87,7 @@ function OverviewPage({ go }: { go: Go }) {
     <div className="space-y-6">
       <PageHeader
         title="Dashboard"
-        subtitle={`Welcome back${who ? ", " + who.name.split(" ")[0] : ""}. Here's your protection summary.`}
+        subtitle={`Welcome back${who ? ", " + who.user.name.split(" ")[0] : ""}. Here's your protection summary.`}
       />
 
       <Loader state={stats} onOpenSettings={() => go("settings")}>
@@ -204,7 +204,7 @@ function firstLine(text: string): string {
 }
 
 const RECOMMENDATION: Record<Verdict, string> = {
-  Spam: "Treat as spam: do not click links or reply. The Gmail pipeline would archive this automatically.",
+  Spam: "Treat as spam: do not click links or reply. The Gmail pipeline would label this as suspected spam automatically.",
   Suspicious: "Read with care. The model leans spam but not strongly enough for the pipeline to act, and it often over-flags legitimate mail in this range.",
   Safe: "Nothing here looks like spam to the model.",
 };
@@ -212,7 +212,7 @@ const RECOMMENDATION: Record<Verdict, string> = {
 function explain(r: Classification, verdict: Verdict): string {
   const p = pct(r.spam_prob);
   if (verdict === "Spam") {
-    return `The model puts the probability of spam at ${p}. That clears both bars the Gmail pipeline requires before it archives anything: confidence of at least ${MIN_CONFIDENCE * 100}% and a spam probability of at least ${MIN_SPAM_PROB * 100}%.`;
+    return `The model puts the probability of spam at ${p}. That clears both bars the Gmail pipeline requires before it labels anything as spam: confidence of at least ${MIN_CONFIDENCE * 100}% and a spam probability of at least ${MIN_SPAM_PROB * 100}%.`;
   }
   if (verdict === "Suspicious") {
     return `The model's own label is spam, at ${p}. That is below the ${MIN_SPAM_PROB * 100}% bar the Gmail pipeline acts on, so this email would be left in the inbox.`;
@@ -222,6 +222,7 @@ function explain(r: Classification, verdict: Verdict): string {
 
 function EmailResult({ text, emailId, result }: { text: string; emailId: string; result: Classification }) {
   const verdict = verdictOf(result);
+  const unreadable = result.low_evidence === true;
   const style = VERDICT_STYLE[verdict];
   const risk = Math.round(result.spam_prob * 100);
   const sig = result.signals;
@@ -281,6 +282,14 @@ function EmailResult({ text, emailId, result }: { text: string; emailId: string;
           <p className="text-xs text-neutral-500">confidence in “{result.label === "SPAM" ? "spam" : "not spam"}”</p>
         </div>
       </div>
+
+      {unreadable && (
+        <p role="status" className="text-sm text-yellow-300 border border-yellow-500/25 bg-yellow-500/8 rounded-lg p-3">
+          {result.evidence
+            ? `Not enough English text to judge, but it ${result.evidence}: free hosting or a bare address that phishing pages use in any language.`
+            : "Not enough English text to judge. The model reads English only, so this email was left alone, not found to be safe."}
+        </p>
+      )}
 
       <div>
         <div className="flex justify-between text-xs text-neutral-500 mb-1.5">
@@ -576,7 +585,8 @@ function decodeEntities(text: string): string {
 }
 
 // Kept outside the component so the last scan survives switching pages.
-let lastScan: { emails: ScannedEmail[]; at: string; filter: string } | null = null;
+// Kept across page switches, but only shown to the account that ran it.
+let lastScan: { emails: ScannedEmail[]; at: string; filter: string; userId: number | undefined } | null = null;
 
 function scanSummary(emails: ScannedEmail[]): string {
   const count = (v: string) => emails.filter((e) => normaliseVerdict(e.verdict) === v).length;
@@ -590,14 +600,232 @@ function scanSummary(emails: ScannedEmail[]): string {
   return `${n - safe} of ${n} emails could not be classified`;
 }
 
+/** What this email really is, in the reader's opinion. Each answer is a correction for the next retrain. */
+function LabelButtons({ email }: { email: ScannedEmail }) {
+  const [state, setState] = useState<{ sent?: "SPAM" | "HAM"; busy?: boolean; error?: string }>({});
+
+  async function send(correct: "SPAM" | "HAM") {
+    setState({ busy: true });
+    const text = email.text || `Subject: ${decodeEntities(email.subject)} From: ${email.from} ${decodeEntities(email.snippet)}`;
+    const predicted = (email.risk ?? 0) >= 50 ? "SPAM" : "HAM";
+    try {
+      await api.sendFeedback(text, correct, predicted, email.id, email.confidence);
+      setState({ sent: correct });
+    } catch (err) {
+      setState({ error: errorMessage(err) });
+    }
+  }
+
+  if (state.sent) {
+    return <p role="status" className="text-[11px] text-emerald-400 mt-1">Saved: {state.sent === "SPAM" ? "spam" : "not spam"}</p>;
+  }
+  return (
+    <div className="mt-1.5 space-y-1">
+      <div className="flex justify-end gap-1.5">
+        {(["HAM", "SPAM"] as const).map((label) => (
+          <button
+            key={label}
+            disabled={state.busy}
+            onClick={() => send(label)}
+            aria-label={`Mark ${email.subject || "this email"} as ${label === "SPAM" ? "spam" : "not spam"}`}
+            className="px-2 py-0.5 rounded border border-white/10 text-[11px] text-neutral-400 hover:text-white hover:bg-white/5 disabled:opacity-40"
+          >
+            {label === "SPAM" ? "Spam" : "Not spam"}
+          </button>
+        ))}
+      </div>
+      {state.error && <p role="alert" className="text-[11px] text-red-400 max-w-48">{state.error}</p>}
+    </div>
+  );
+}
+
+// What Google's sign-in page ended with, from the ?gmail= the API sends the
+// browser back with. Read once, then removed so a reload does not repeat it.
+const GMAIL_OUTCOMES: Record<string, { ok: boolean; text: string; scan?: boolean }> = {
+  connected: { ok: true, scan: true, text: "Gmail connected. Scanning your inbox now; from here on, new spam gets the label “Cyberastryx: suspected spam” within a minute of arriving." },
+  denied: { ok: false, text: "Connecting Gmail was cancelled." },
+  scope: { ok: false, text: "Google was not given access to Gmail. Connect again and leave the permission ticked on Google's page." },
+  taken: { ok: false, text: "That Gmail is already connected to another Cyberastryx account." },
+  failed: { ok: false, text: "Google refused the sign-in. Try again; if it keeps failing, an admin should check the server's Google setup." },
+};
+
+function takeGmailOutcome(): { ok: boolean; text: string; scan?: boolean } | null {
+  const params = new URLSearchParams(window.location.search);
+  const outcome = params.get("gmail");
+  if (outcome === null) return null;
+  params.delete("gmail");
+  const rest = params.toString();
+  window.history.replaceState(null, "", window.location.pathname + (rest ? "?" + rest : ""));
+  return GMAIL_OUTCOMES[outcome] ?? null;
+}
+
+/** Send the browser to Google's sign-in; it comes back to this page with ?gmail=. */
+async function startGmailConnect() {
+  const { url } = await api.gmailConnect(window.location.origin + window.location.pathname);
+  window.location.assign(url);
+}
+
+function GmailPanel({ status, onChange }: { status: GmailStatus | null; onChange: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function connect() {
+    setBusy(true);
+    setError(null);
+    try {
+      await startGmailConnect();
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  async function disconnect() {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.gmailDisconnect();
+      onChange();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+    setBusy(false);
+  }
+
+  if (status === null) return null;
+  return (
+    <div className="space-y-2 pb-4 border-b border-white/5">
+      <p className="text-xs text-neutral-500">Your Gmail</p>
+      {status.connected ? (
+        <>
+          <p className="text-sm text-white break-all">{status.address}</p>
+          {status.problem ? (
+            <p role="alert" className="text-xs text-red-400">{status.problem}</p>
+          ) : (
+            <p className="text-xs text-neutral-600">
+              {status.checked_at ? `Checked for new mail ${timeAgo(status.checked_at)}.` : "Watching for new mail."}
+            </p>
+          )}
+          <div className="flex gap-2">
+            {status.problem && (
+              <button onClick={connect} disabled={busy} className="flex-1 py-2 rounded-lg gradient-bg text-white text-xs font-semibold disabled:opacity-40">
+                Connect Gmail again
+              </button>
+            )}
+            <button onClick={disconnect} disabled={busy} className="flex-1 py-2 rounded-lg border border-white/10 text-xs text-neutral-300 hover:bg-white/5 disabled:opacity-40">
+              Disconnect
+            </button>
+          </div>
+        </>
+      ) : status.configured ? (
+        <>
+          <p className="text-xs text-neutral-500 leading-relaxed">
+            Connect your own Gmail. Only you can scan it, and new spam in it is labelled; nothing is deleted or moved.
+          </p>
+          <button onClick={connect} disabled={busy} className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl gradient-bg text-white text-sm font-semibold hover:opacity-90 disabled:opacity-40 transition-all">
+            {busy ? <Spinner /> : <Mail size={14} />} Connect Gmail
+          </button>
+        </>
+      ) : (
+        <p className="text-xs text-neutral-500 leading-relaxed">
+          Gmail sign-in is not set up on this server yet. An admin adds Google's client file; see “Connecting Gmail” in the README.
+        </p>
+      )}
+      {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
+    </div>
+  );
+}
+
+const PROMPT_KEY = (userId: number) => `cyberastryx.gmailPrompt.${userId}`;
+
+function promptDismissed(userId: number): boolean {
+  try {
+    return localStorage.getItem(PROMPT_KEY(userId)) === "later";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Asks a person with no Gmail connected to give access, on their first visit
+ * after signing in or signing up. "Not now" is remembered in this browser;
+ * the Inbox Scanner keeps its Connect Gmail button either way.
+ */
+function GmailAccessPrompt({ userId, returning }: { userId: number; returning: boolean }) {
+  const [status, setStatus] = useState<GmailStatus | null>(null);
+  const [hidden, setHidden] = useState(() => returning || promptDismissed(userId));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hidden) api.gmailStatus().then(setStatus, () => {});
+  }, [userId, hidden]);
+
+  if (hidden || !status || !status.configured || status.connected) return null;
+
+  function later() {
+    try {
+      localStorage.setItem(PROMPT_KEY(userId), "later");
+    } catch {
+      // private window: the prompt simply comes back next time
+    }
+    setHidden(true);
+  }
+
+  async function give() {
+    setBusy(true);
+    setError(null);
+    try {
+      await startGmailConnect();
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+      <div role="dialog" aria-modal="true" aria-labelledby="gmail-prompt-title" className="glass rounded-2xl p-6 max-w-md w-full space-y-4 border border-white/10">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl gradient-bg flex items-center justify-center shrink-0"><Mail size={18} className="text-white" /></div>
+          <h2 id="gmail-prompt-title" className="text-lg font-semibold text-white" style={DISPLAY_FONT}>Give access to your Gmail</h2>
+        </div>
+        <ul className="space-y-2 text-sm text-neutral-400 list-disc pl-5">
+          <li>Cyberastryx reads your inbox and checks each email for spam.</li>
+          <li>New spam gets the label “Cyberastryx: suspected spam”. Nothing is deleted, moved or sent.</li>
+          <li>Only you can see or scan your Gmail. Disconnect it any time in the Inbox Scanner.</li>
+        </ul>
+        <p className="text-xs text-neutral-600">Google will ask you to choose your Gmail and allow access.</p>
+        {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
+        <div className="flex gap-2">
+          <button onClick={give} disabled={busy} className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-xl gradient-bg text-white text-sm font-semibold hover:opacity-90 disabled:opacity-40">
+            {busy ? <Spinner /> : <Mail size={14} />} Give access
+          </button>
+          <button onClick={later} disabled={busy} className="px-4 py-2.5 rounded-xl border border-white/10 text-sm text-neutral-300 hover:bg-white/5 disabled:opacity-40">
+            Not now
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function InboxPage({ go }: { go: Go }) {
   const [limit, setLimit] = useState(10);
   const [filter, setFilter] = useState("INBOX");
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const [scan, setScan] = useState(lastScan);
+  const me = session.use()?.user.id;
+  const [scan, setScan] = useState(lastScan && lastScan.userId === me ? lastScan : null);
   const [services, setServices] = useState<{ n8n: boolean; api: boolean } | null>(null);
+  const [gmail, setGmail] = useState<GmailStatus | null>(null);
+  const [gmailNote] = useState(takeGmailOutcome);
   const cfg = settings.use();
+
+  function loadGmail() {
+    api.gmailStatus().then(setGmail, () => setGmail(null));
+  }
+  useEffect(loadGmail, [cfg.apiUrl]);
 
   // Cheap reachability checks only; neither of these runs the workflow.
   useEffect(() => {
@@ -608,14 +836,14 @@ function InboxPage({ go }: { go: Go }) {
     return () => {
       cancelled = true;
     };
-  }, [cfg.webhookUrl, cfg.apiUrl, scan]);
+  }, [cfg.apiUrl, scan]);
 
   async function run() {
     setScanning(true);
     setError(null);
     try {
-      const emails = await scanInbox(limit, filter);
-      lastScan = { emails, at: new Date().toISOString(), filter };
+      const emails = await api.scanInbox(limit, filter);
+      lastScan = { emails, at: new Date().toISOString(), filter, userId: me };
       setScan(lastScan);
       history.add(
         emails.map((e) => ({
@@ -634,17 +862,30 @@ function InboxPage({ go }: { go: Go }) {
     setScanning(false);
   }
 
+  // Access was just given: scan the inbox without waiting for a click.
+  useEffect(() => {
+    if (gmailNote?.scan) run();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const selectClass = "w-full bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-red-500";
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Inbox Scanner" subtitle="Pulls your real Gmail messages through n8n and runs each one through the model." />
+      <PageHeader title="Inbox Scanner" subtitle="Reads your own Gmail and runs each message through the model." />
+      {gmailNote && (
+        <p role="status" className={`text-sm rounded-lg p-3 border ${gmailNote.ok ? "text-emerald-300 border-emerald-500/25 bg-emerald-500/8" : "text-yellow-300 border-yellow-500/25 bg-yellow-500/8"}`}>
+          {gmailNote.text}
+        </p>
+      )}
 
       <div className="grid lg:grid-cols-[280px_1fr] gap-6 items-start">
         <div className="glass rounded-xl p-5 space-y-4">
+          <GmailPanel status={gmail} onChange={loadGmail} />
           <div className="space-y-1.5">
             {[
-              { name: "n8n", up: services?.n8n },
+              // A connected Gmail is read by the API itself; n8n matters only without one.
+              ...(gmail?.connected ? [] : [{ name: "n8n", up: services?.n8n }]),
               { name: "Cyberastryx API", up: services?.api },
             ].map((s) => (
               <div key={s.name} className="flex items-center gap-2 text-xs">
@@ -713,6 +954,7 @@ function InboxPage({ go }: { go: Go }) {
                       <VerdictBadge verdict={verdict} />
                       <p className="text-[11px] font-mono text-neutral-500 mt-1">risk {Math.round(e.risk ?? 0)}%</p>
                       {e.date && <p className="text-[11px] text-neutral-600">{new Date(e.date).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</p>}
+                      <LabelButtons email={e} />
                     </div>
                   </div>
                 );
@@ -1021,7 +1263,8 @@ function AlertsPage() {
 function ProfilePage() {
   const who = session.use();
   const entries = history.use();
-  const name = who?.name ?? "Local user";
+  const user = who?.user;
+  const name = user?.name ?? "";
   const flagged = entries.filter(isFlagged).length;
 
   return (
@@ -1033,8 +1276,8 @@ function ProfilePage() {
             {initials(name)}
           </div>
           <h2 className="font-semibold text-white mb-0.5">{name}</h2>
-          <p className="text-sm text-neutral-500 mb-4 break-all">{who?.email || "No email entered"}</p>
-          <span className="px-3 py-1 rounded-full text-xs font-medium bg-red-500/10 border border-red-500/20 text-red-400">Local session</span>
+          <p className="text-sm text-neutral-500 mb-4 break-all">{user?.email}</p>
+          <span className="px-3 py-1 rounded-full text-xs font-medium bg-red-500/10 border border-red-500/20 text-red-400 capitalize">{user?.role}</span>
           <div className="mt-5 grid grid-cols-2 gap-3 text-center">
             {[{ v: entries.length.toLocaleString(), l: "Analyses" }, { v: flagged.toLocaleString(), l: "Flagged" }].map((s) => (
               <div key={s.l} className="bg-white/3 rounded-lg p-3">
@@ -1047,12 +1290,14 @@ function ProfilePage() {
 
         <div className="lg:col-span-2 space-y-4">
           <div className="glass rounded-xl p-5">
-            <h3 className="text-sm font-semibold text-white mb-4">Session details</h3>
+            <h3 className="text-sm font-semibold text-white mb-4">Account</h3>
             <div className="space-y-3">
               {[
                 { label: "Name", value: name },
-                { label: "Email", value: who?.email || "—" },
-                { label: "Using this browser since", value: who ? formatDateTime(who.since) : "—" },
+                { label: "Email", value: user?.email ?? "—" },
+                { label: "Role", value: user?.role === "admin" ? "Admin" : "User" },
+                { label: "Member since", value: user ? formatDateTime(user.created_at) : "—" },
+                { label: "Signed in", value: user?.last_login ? formatDateTime(user.last_login) : "—" },
                 { label: "Analyses from this browser", value: entries.length.toLocaleString() },
               ].map((f) => (
                 <div key={f.label} className="flex items-center justify-between gap-4 py-2 border-b border-white/5">
@@ -1062,10 +1307,11 @@ function ProfilePage() {
               ))}
             </div>
             <p className="text-xs text-neutral-600 mt-4 leading-relaxed">
-              Accounts are not connected to a server yet. This is the name and email you signed in with, remembered
-              in this browser, together with what this browser has analyzed.
+              Your account is stored by the Cyberastryx API. Analysis history stays in this browser.
             </p>
           </div>
+
+          <ChangePassword />
 
           <div className="glass rounded-xl p-5">
             <h3 className="text-sm font-semibold text-white mb-4">Recent activity</h3>
@@ -1089,13 +1335,68 @@ function ProfilePage() {
   );
 }
 
+function ChangePassword() {
+  const [form, setForm] = useState({ current: "", next: "", confirm: "" });
+  const [state, setState] = useState<{ busy: boolean; note: { ok: boolean; text: string } | null }>({ busy: false, note: null });
+  const mismatch = form.confirm !== "" && form.next !== form.confirm;
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (mismatch) return;
+    setState({ busy: true, note: null });
+    try {
+      session.setUser(await api.changePassword(form.current, form.next));
+      setForm({ current: "", next: "", confirm: "" });
+      setState({ busy: false, note: { ok: true, text: "Password changed. Your other sessions were signed out." } });
+    } catch (err) {
+      setState({ busy: false, note: { ok: false, text: errorMessage(err) } });
+    }
+  }
+
+  const input = "w-full px-3 py-2 bg-white/5 border border-white/10 rounded-lg text-sm text-white focus:outline-none focus:border-red-500 transition-colors";
+  const fields = [
+    { id: "current", label: "Current password", auto: "current-password" },
+    { id: "next", label: "New password (at least 8 characters)", auto: "new-password" },
+    { id: "confirm", label: "Repeat new password", auto: "new-password" },
+  ] as const;
+
+  return (
+    <form onSubmit={submit} className="glass rounded-xl p-5 space-y-3">
+      <h3 className="text-sm font-semibold text-white">Change password</h3>
+      {fields.map((f) => (
+        <div key={f.id}>
+          <label htmlFor={"pw-" + f.id} className="block text-xs text-neutral-500 mb-1">{f.label}</label>
+          <input
+            id={"pw-" + f.id}
+            type="password"
+            required
+            minLength={f.id === "current" ? undefined : 8}
+            autoComplete={f.auto}
+            value={form[f.id]}
+            onChange={(e) => setForm({ ...form, [f.id]: e.target.value })}
+            className={input}
+          />
+        </div>
+      ))}
+      {mismatch && <p className="text-xs text-red-400">New passwords don't match.</p>}
+      <div className="flex items-center gap-3 pt-1">
+        <button type="submit" disabled={state.busy || mismatch} className="flex items-center gap-2 px-4 py-2 rounded-xl gradient-bg text-white text-sm font-semibold hover:opacity-90 disabled:opacity-40">
+          {state.busy && <Spinner size={14} />}
+          Change password
+        </button>
+        {state.note && <p role="status" className={`text-xs ${state.note.ok ? "text-emerald-400" : "text-red-400"}`}>{state.note.text}</p>}
+      </div>
+    </form>
+  );
+}
+
 // ─── Settings ────────────────────────────────────────────────────────────────
 
 export function ConnectionSettings() {
   const saved = settings.use();
   const [form, setForm] = useState(saved);
   const [test, setTest] = useState<{ state: "idle" | "running" | "done"; lines: { ok: boolean; text: string }[] }>({ state: "idle", lines: [] });
-  const dirty = form.apiUrl !== saved.apiUrl || form.apiKey !== saved.apiKey || form.webhookUrl !== saved.webhookUrl;
+  const dirty = form.apiUrl !== saved.apiUrl;
 
   async function saveAndTest() {
     settings.set(form);
@@ -1109,7 +1410,7 @@ export function ConnectionSettings() {
         : { ok: false, text: "API reachable, but its model has not loaded." });
       try {
         await api.stats(1, 0);
-        lines.push({ ok: true, text: "API key accepted." });
+        lines.push({ ok: true, text: "Signed in: the API accepted your session." });
       } catch (err) {
         lines.push({ ok: false, text: errorMessage(err) });
       }
@@ -1118,15 +1419,13 @@ export function ConnectionSettings() {
     }
     lines.push((await isN8nUp())
       ? { ok: true, text: "n8n reachable. (Whether the workflow is published shows when you scan.)" }
-      : { ok: false, text: "n8n not reachable at that webhook address." });
+      : { ok: false, text: "n8n not reachable, or no inbox is connected yet." });
     setTest({ state: "done", lines });
   }
 
   const input = "w-full px-3 py-2 bg-white/5 border border-white/10 rounded-lg text-sm text-white placeholder:text-neutral-600 focus:outline-none focus:border-red-500 transition-colors font-mono";
   const fields: { id: keyof typeof form; label: string; hint: string; type: string; placeholder: string }[] = [
     { id: "apiUrl", label: "API address", hint: "Where spam_detection/api_server.py is running.", type: "url", placeholder: DEFAULT_SETTINGS.apiUrl },
-    { id: "apiKey", label: "API key", hint: "From generate_key.py. Kept in this browser only.", type: "password", placeholder: "sk-spam-..." },
-    { id: "webhookUrl", label: "n8n scan webhook", hint: "The production /webhook/ address, not /webhook-test/.", type: "url", placeholder: DEFAULT_SETTINGS.webhookUrl },
   ];
 
   return (
@@ -1187,7 +1486,7 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
     },
     {
       label: "Sign out",
-      desc: "Ends this browser's session. Settings and history stay.",
+      desc: "Ends your session on the server and in this browser. Settings and history stay.",
       control: (
         <button onClick={onSignOut} className="px-4 py-1.5 rounded-lg border border-white/10 text-sm text-neutral-300 hover:bg-white/5 transition-all">
           Sign out
@@ -1223,16 +1522,18 @@ function SettingsPage({ onSignOut }: { onSignOut: () => void }) {
 // ─── Main dashboard shell ─────────────────────────────────────────────────────
 
 export default function UserDashboard({ onNavigate }: UserDashboardProps) {
-  const [page, setPage] = useState<Page>("overview");
+  // Back from Google's Gmail sign-in: open the Inbox Scanner, which says how it went.
+  const [returning] = useState(() => new URLSearchParams(window.location.search).has("gmail"));
+  const [page, setPage] = useState<Page>(returning ? "inbox" : "overview");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const who = session.use();
   const unread = useUnreadAlerts();
   const cfg = settings.use();
   const health = useLoad(() => api.health(), 15000, cfg.apiUrl);
-  const name = who?.name ?? "Local user";
+  const name = who?.user.name ?? "";
 
-  function signOut() {
-    session.end();
+  async function handleSignOut() {
+    await signOut();
     onNavigate("landing");
   }
 
@@ -1245,7 +1546,7 @@ export default function UserDashboard({ onNavigate }: UserDashboardProps) {
     reports: <ReportsPage />,
     notifications: <AlertsPage />,
     profile: <ProfilePage />,
-    settings: <SettingsPage onSignOut={signOut} />,
+    settings: <SettingsPage onSignOut={handleSignOut} />,
   };
 
   // A failed check outranks the last good answer, so "online" cannot outlive the API.
@@ -1253,6 +1554,7 @@ export default function UserDashboard({ onNavigate }: UserDashboardProps) {
 
   return (
     <div className="h-screen flex bg-[#050505] overflow-hidden">
+      {who && <GmailAccessPrompt userId={who.user.id} returning={returning} />}
       <aside
         className={`fixed lg:static inset-y-0 left-0 z-40 w-60 flex flex-col glass border-r border-white/5 transition-transform duration-300 ${sidebarOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"}`}
       >
@@ -1289,10 +1591,16 @@ export default function UserDashboard({ onNavigate }: UserDashboardProps) {
             </div>
             <div className="flex-1 min-w-0">
               <p className="text-xs font-medium text-white truncate">{name}</p>
-              <p className="text-[10px] text-neutral-600 truncate">{who?.email || "Local session"}</p>
+              <p className="text-[10px] text-neutral-600 truncate">{who?.user.email}</p>
             </div>
           </div>
-          <button onClick={signOut} className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm text-neutral-500 hover:text-red-400 hover:bg-red-500/5 transition-all">
+          {who?.user.role === "admin" && (
+            <button onClick={() => onNavigate("admin-dashboard")} className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm text-neutral-400 hover:text-white hover:bg-white/5 transition-all">
+              <Shield size={15} />
+              Admin console
+            </button>
+          )}
+          <button onClick={handleSignOut} className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm text-neutral-500 hover:text-red-400 hover:bg-red-500/5 transition-all">
             <LogOut size={15} />
             Sign out
           </button>

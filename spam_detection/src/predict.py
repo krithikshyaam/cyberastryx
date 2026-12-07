@@ -13,11 +13,46 @@ Usage (Python API):
 """
 
 import os
+import re
 import argparse
+import urllib.parse
 import numpy as np
 from src import config
 from src.preprocessor import SpamTokenizer
 from src.models.baseline_model import load_baseline_model
+
+
+LINK = re.compile(r"https?://[^\s'\"<>()\[\]]+", re.I)
+IP_HOST = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
+
+# Mail the model cannot read but whose links give it away is labelled spam at
+# this probability: over the pipeline's 0.85 confidence bar, under its 0.99
+# bar for mail Gmail has put in a category. The site and the extension show it
+# as Suspicious, and the workflow labels it only if Gmail did not file it.
+LINK_EVIDENCE_PROB = 0.9
+
+
+def link_evidence(text: str):
+    """
+    Why the links in an email look like phishing, whatever its language, or
+    None. Only signals that no legitimate 2026 mailing-list email set off:
+    free hosting with no everyday use in mail (link_image_checker.FREE_HOSTS,
+    weight 25) and raw IP addresses.
+    """
+    from link_image_checker import free_host    # here: it imports requests and bs4
+
+    for url in LINK.findall(text):
+        try:
+            parts = urllib.parse.urlsplit(url)
+            host = (parts.hostname or "").lower()
+        except ValueError:
+            continue
+        hosted = free_host(host, parts.path)
+        if hosted and hosted[1] >= 25:
+            return f"links to {hosted[0]}"
+        if IP_HOST.fullmatch(host):
+            return "links to a raw IP address"
+    return None
 
 
 class SpamPredictor:
@@ -28,8 +63,9 @@ class SpamPredictor:
         model_type: "baseline" (Keras BiLSTM) or "transformer" (PyTorch BERT)
     """
 
-    def __init__(self, model_type: str = "baseline"):
+    def __init__(self, model_type: str = "baseline", model_path: str = None):
         self.model_type = model_type
+        self.model_path = model_path
         self._load()
 
     def _load(self):
@@ -45,7 +81,7 @@ class SpamPredictor:
             import torch
             from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-            model_path = config.TRANSFORMER_MODEL_PATH
+            model_path = self.model_path or config.TRANSFORMER_MODEL_PATH
             if not os.path.exists(os.path.join(model_path, "config.json")):
                 raise FileNotFoundError(
                     f"No fine-tuned model in {model_path}. "
@@ -101,7 +137,10 @@ class SpamPredictor:
 
         threshold is the spam_prob at or above which the label is SPAM.
         spam_prob and ham_prob do not depend on it; confidence is the
-        probability of whichever label was assigned.
+        probability of whichever label was assigned. Text the baseline model
+        cannot read (see SpamTokenizer.is_readable) gets low_evidence: true,
+        and is labelled SPAM only if its links give it away (link_evidence),
+        at LINK_EVIDENCE_PROB with the reason in "evidence".
         """
         if not texts:
             return []
@@ -111,7 +150,28 @@ class SpamPredictor:
             probs = self._predict_transformer(texts)
 
         results = []
-        for spam_prob in probs:
+        for i, spam_prob in enumerate(probs):
+            if self.model_type == "baseline" and not self.tokenizer.is_readable(texts[i]):
+                evidence = link_evidence(texts[i])
+                if evidence:
+                    results.append({
+                        "label"       : "SPAM",
+                        "confidence"  : LINK_EVIDENCE_PROB,
+                        "spam_prob"   : LINK_EVIDENCE_PROB,
+                        "ham_prob"    : round(1 - LINK_EVIDENCE_PROB, 4),
+                        "low_evidence": True,
+                        "evidence"    : evidence,
+                    })
+                    continue
+                # Abstain: not spam, and a 50% that says nothing was learned.
+                results.append({
+                    "label"       : "HAM",
+                    "confidence"  : 0.5,
+                    "spam_prob"   : 0.5,
+                    "ham_prob"    : 0.5,
+                    "low_evidence": True,
+                })
+                continue
             spam_prob = float(spam_prob)
             label = "SPAM" if spam_prob >= threshold else "HAM"
             confidence = spam_prob if label == "SPAM" else 1 - spam_prob

@@ -23,6 +23,11 @@ for resource in ["stopwords", "punkt"]:
 
 STOPWORDS = set(stopwords.words("english"))
 
+# Below either bar the model is guessing. On the real-inbox set neither trips;
+# on the test split about 0.5% of emails do.
+MIN_KNOWN_WORDS = 3
+MIN_KNOWN_SHARE = 0.3
+
 
 # ─────────────────────────────────────────────
 # Text Cleaning
@@ -109,6 +114,19 @@ class SpamTokenizer:
         obj.fitted = True
         print(f"Tokenizer loaded <- {path}")
         return obj
+
+    def is_readable(self, text: str) -> bool:
+        """
+        Whether enough of the text is in the model's English vocabulary for a
+        score to mean anything. Cleaning keeps only a-z, so other scripts, and
+        emails that are only links or symbols, reach the model nearly empty,
+        and it still returns a confident-looking number. "subject" and "from"
+        do not count: production text always contains them.
+        """
+        words = [w for w in clean_text(text).split() if w not in ("subject", "from")]
+        index = self.tokenizer.word_index
+        known = sum(1 for w in words if index.get(w, config.MAX_VOCAB_SIZE) < config.MAX_VOCAB_SIZE)
+        return known >= MIN_KNOWN_WORDS and known / len(words) >= MIN_KNOWN_SHARE
 
     @property
     def vocab_size(self) -> int:

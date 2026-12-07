@@ -23,6 +23,8 @@
 const SNIPPET_MAX = 2000;   // matches the n8n slice
 const BATCH_MAX = 40;
 const DEBOUNCE_MS = 400;
+const RETRY_MS = 30000;      // a failed row is scored again after this long
+const CACHE_MAX = 5000;      // verdicts kept; the oldest go first
 
 const DEFAULTS = {
   enabled: true,
@@ -91,7 +93,9 @@ function hash(str) {
 
 function rowKey(tr, text) {
   // Gmail recycles DOM nodes aggressively, so the row's own id is useless as a
-  // cache key. The thread id is stable when present; hash the content when not.
+  // cache key. The thread id tells threads apart; the content hash is part of
+  // the key too, because a reply changes the row's preview but not its thread,
+  // and the new preview needs its own verdict.
   const holder = tr.hasAttribute('data-legacy-thread-id')
     ? tr
     : tr.querySelector('[data-legacy-thread-id], [data-thread-id]');
@@ -99,7 +103,19 @@ function rowKey(tr, text) {
     holder &&
     (holder.getAttribute('data-legacy-thread-id') ||
       holder.getAttribute('data-thread-id'));
-  return id || hash(text);
+  return (id ? id + ':' : '') + hash(text);
+}
+
+function remember(key, result) {
+  verdicts.delete(key);          // re-insert, so Map order is oldest-first
+  verdicts.set(key, result);
+  if (verdicts.size > CACHE_MAX) verdicts.delete(verdicts.keys().next().value);
+}
+
+function verdictFor(result) {
+  // A result without a probability (an error, or a reply missing an entry)
+  // shows as an error rather than as a badge reading "undefined".
+  return result.error ? 'ERROR' : decide(result) || 'ERROR';
 }
 
 // ── Verdict ─────────────────────────────────────────────────────────────────
@@ -174,8 +190,13 @@ function scan() {
 
     if (verdicts.has(key)) {
       const result = verdicts.get(key);
-      paint(tr, result.error ? 'ERROR' : decide(result), result);
-      return;
+      // An error is not a verdict: once it is old enough, score the row again,
+      // so starting the API fixes the badges without reloading Gmail.
+      if (!(result.error && Date.now() - result.at > RETRY_MS)) {
+        paint(tr, verdictFor(result), result);
+        return;
+      }
+      verdicts.delete(key);
     }
 
     paint(tr, 'PENDING', null);
@@ -205,13 +226,17 @@ function send(items) {
 
     if (!resp || !resp.ok) {
       const error = (resp && resp.error) || 'Unknown error';
-      items.forEach(function (i) { verdicts.set(i.key, { error: error }); });
+      const at = Date.now();
+      items.forEach(function (i) { remember(i.key, { error: error, at: at }); });
       repaint();
+      // Its own timer: schedule() is reset by every Gmail DOM change, which
+      // would keep cancelling a retry left on it.
+      setTimeout(schedule, RETRY_MS + 100);
       return;
     }
 
     resp.data.forEach(function (r) {
-      if (r && r.key) verdicts.set(r.key, r);
+      if (r && r.key) remember(r.key, r);
     });
     repaint();
   });
@@ -221,8 +246,7 @@ function repaint() {
   document.querySelectorAll('tr.zA').forEach(function (tr) {
     const key = tr.dataset.caxKey;
     if (!key || !verdicts.has(key)) return;
-    const result = verdicts.get(key);
-    paint(tr, result.error ? 'ERROR' : decide(result), result);
+    paint(tr, verdictFor(verdicts.get(key)), verdicts.get(key));
   });
 }
 

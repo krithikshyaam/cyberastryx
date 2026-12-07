@@ -35,6 +35,7 @@
     {
       "parameters": {
         "operation": "get",
+        "simple": false,
         "messageId": "={{$json.id}}"
       },
       "type": "n8n-nodes-base.gmail",
@@ -56,7 +57,7 @@
     {
       "parameters": {
         "mode": "raw",
-        "jsonOutput": "={\n  \"id\": \"{{ $json.id }}\",\n  \"threadId\": \"{{ $json.threadId }}\",\n  \"subject\": \"{{ ($json.Subject || '').replace(/\"/g, \"'\") }}\",\n  \"from\": \"{{ ($json.From || '').replace(/\"/g, \"'\") }}\",\n  \"snippet\": \"{{ ($json.snippet || '').replace(/\"/g, \"'\").slice(0, 300) }}\",\n  \"internalDate\": \"{{ $json.internalDate }}\",\n  \"gmailCategory\": \"{{ ($json.labels || []).map(l => l.id).filter(i => i.indexOf('CATEGORY_') === 0).join(',') }}\",\n  \"isNoReply\": \"{{ /no-?reply|noreply|do-?not-?reply|notifications?@|updates?@|alerts?@|hello@|hi@|info@|news(?:letter)?@|mailer@|marketing@|support@|@(?:e|em|mail|email|mailer|mailing|news|newsletter|hello|hi|info|updates?|notifications?|notify|marketing|campaign|reply|send|mkt|crm|msg)\\./i.test($json.From || '') }}\",\n  \"emailText\": \"Subject: {{ ($json.Subject || '').replace(/\"/g, \"'\") }} From: {{ ($json.From || '').replace(/\"/g, \"'\") }} {{ ($json.snippet || '').replace(/\"/g, \"'\").slice(0, 2000) }}\"\n}",
+        "jsonOutput": "={\n  \"id\": {{ JSON.stringify($json.id || '') }},\n  \"threadId\": {{ JSON.stringify($json.threadId || '') }},\n  \"subject\": {{ JSON.stringify(($json.Subject || $json.subject || '').replace(/\"/g, \"'\")) }},\n  \"from\": {{ JSON.stringify(($json.From || ($json.from && $json.from.text) || '').replace(/\"/g, \"'\")) }},\n  \"snippet\": {{ JSON.stringify(($json.snippet || ($json.text || ($json.html || '').replace(/<[^>]+>/g, ' ') || $json.snippet || '').replace(/\\s+/g, ' ').trim().replace(/\"/g, \"'\")).replace(/\"/g, \"'\").slice(0, 300)) }},\n  \"internalDate\": {{ JSON.stringify(String($json.internalDate || ($json.date ? new Date($json.date).getTime() : ''))) }},\n  \"gmailCategory\": {{ JSON.stringify((($json.labels || []).map(l => l.id).concat($json.labelIds || [])).filter(i => i.indexOf('CATEGORY_') === 0).join(',')) }},\n  \"emailText\": {{ JSON.stringify(\"Subject: \" + ($json.Subject || $json.subject || '').replace(/\"/g, \"'\") + \" From: \" + ($json.From || ($json.from && $json.from.text) || '').replace(/\"/g, \"'\") + \" \" + ($json.text || ($json.html || '').replace(/<[^>]+>/g, ' ') || $json.snippet || '').replace(/\\s+/g, ' ').trim().replace(/\"/g, \"'\").slice(0, 2000)) }}\n}",
         "includeOtherFields": true,
         "options": {}
       },
@@ -158,7 +159,7 @@
         "operation": "addLabels",
         "messageId": "={{ $('Edit Fields').item.json.id }}",
         "labelIds": [
-          "SPAM"
+          "CHOOSE_YOUR_SUSPECTED_SPAM_LABEL"
         ]
       },
       "type": "n8n-nodes-base.gmail",
@@ -168,32 +169,8 @@
         576
       ],
       "id": "b95f338e-a131-40d6-b5ea-ddeeeadd23fb",
-      "name": "Add label to message",
+      "name": "Add suspected-spam label",
       "webhookId": "303e5fc8-c2e5-4855-8eac-7ddf3309627d",
-      "credentials": {
-        "gmailOAuth2": {
-          "id": "VIL8CE6Eem1JGNBo",
-          "name": "Gmail account"
-        }
-      }
-    },
-    {
-      "parameters": {
-        "operation": "removeLabels",
-        "messageId": "={{ $('Edit Fields').item.json.id }}",
-        "labelIds": [
-          "INBOX"
-        ]
-      },
-      "type": "n8n-nodes-base.gmail",
-      "typeVersion": 2.1,
-      "position": [
-        2816,
-        496
-      ],
-      "id": "34967a35-01e3-42c5-b825-35f618d0653c",
-      "name": "Remove label from message",
-      "webhookId": "4cba0b7e-4ca1-4ccf-9a20-327a8db9320b",
       "credentials": {
         "gmailOAuth2": {
           "id": "VIL8CE6Eem1JGNBo",
@@ -260,6 +237,7 @@
     {
       "parameters": {
         "operation": "getAll",
+        "simple": false,
         "limit": "={{ Number($json.query.limit) || 10 }}",
         "filters": {
           "includeSpamTrash": "={{ ($json.query.filter || 'INBOX') === 'SPAM' }}",
@@ -284,7 +262,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const edit = $('Edit Fields').all();\n\nreturn $input.all().map((item, i) => {\n  const src = edit[i]?.json || {};\n  const m = item.json || {};\n\n  if (!m.label && !src.subject) return null;\n\n  let verdict = 'CLEAN';\n  let confidence = m.confidence || 0;\n  let risk = Math.round((m.spam_prob || 0) * 100);\n\n  if (m.label === 'SPAM') {\n    // Gmail already declined to file this as spam. Trust that over our own\n    // classifier, which flags roughly two in five legitimate emails.\n    const legit = (src.gmailCategory || '').length > 0;\n    verdict = (legit && m.spam_prob < 0.99) ? 'SUSPICIOUS' : 'SPAM';\n  }\n\n  return {\n    json: {\n      id: src.id || '',\n      subject: src.subject || '(no subject)',\n      from: src.from || '',\n      snippet: (src.snippet || '').slice(0, 160),\n      verdict,\n      confidence,\n      risk,\n      date: src.internalDate ? new Date(Number(src.internalDate)).toISOString() : new Date().toISOString()\n    },\n    pairedItem: { item: i }\n  };\n}).filter(Boolean);"
+        "jsCode": "const edit = $('Edit Fields').all();\n\nreturn $input.all().map((item, i) => {\n  const src = edit[i]?.json || {};\n  const m = item.json || {};\n\n  if (!m.label && !src.subject) return null;\n\n  let verdict = 'CLEAN';\n  let confidence = m.confidence || 0;\n  let risk = Math.round((m.spam_prob || 0) * 100);\n\n  if (m.label === 'SPAM') {\n    // Gmail already declined to file this as spam. Trust that over our own\n    // classifier, which flags roughly two in five legitimate emails.\n    const legit = (src.gmailCategory || '').length > 0;\n    verdict = (legit && m.spam_prob < 0.99) ? 'SUSPICIOUS' : 'SPAM';\n  }\n\n  return {\n    json: {\n      id: src.id || '',\n      subject: src.subject || '(no subject)',\n      from: src.from || '',\n      snippet: (src.snippet || '').slice(0, 160),\n      text: src.emailText || '',\n      verdict,\n      confidence,\n      risk,\n      date: src.internalDate ? new Date(Number(src.internalDate)).toISOString() : new Date().toISOString()\n    },\n    pairedItem: { item: i }\n  };\n}).filter(Boolean);"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -387,7 +365,7 @@
       "main": [
         [
           {
-            "node": "Add label to message",
+            "node": "Add suspected-spam label",
             "type": "main",
             "index": 0
           }
@@ -395,17 +373,6 @@
         [
           {
             "node": "Add label to message1",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Add label to message": {
-      "main": [
-        [
-          {
-            "node": "Remove label from message",
             "type": "main",
             "index": 0
           }

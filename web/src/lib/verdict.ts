@@ -3,7 +3,7 @@ import type { Classification } from "./api";
 export type Verdict = "Safe" | "Suspicious" | "Spam";
 export type Risk = "Low" | "Medium" | "High" | "Critical";
 
-// The bar the n8n workflow's "If" node applies before it archives anything.
+// The bar the n8n workflow's "If" node applies before it labels anything as spam.
 // Keep in sync with gmail_spam_detection_workflow.json, extension/content.js
 // and spam_detection/evaluate_classifier_api.py.
 export const MIN_CONFIDENCE = 0.85;
@@ -12,7 +12,7 @@ export const MIN_SPAM_PROB = 0.99;
 /**
  * The model's raw label over-flags legitimate mail, so the pipeline only acts
  * on a stricter rule. This applies the same rule to a single classification:
- * "Spam" is what the pipeline would archive, "Suspicious" is what the model
+ * "Spam" is what the pipeline would label as suspected spam, "Suspicious" is what the model
  * called spam but that falls short of the bar.
  */
 export function verdictOf(r: Pick<Classification, "label" | "confidence" | "spam_prob">): Verdict {

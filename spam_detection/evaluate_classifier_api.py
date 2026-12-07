@@ -9,7 +9,7 @@ Optional: gmail_category (e.g. "CATEGORY_PERSONAL"; empty when Gmail assigned no
 
 Reports two sets of metrics: the model's raw label, and the decision the n8n
 workflow actually acts on (the rule in its "If" node, mirrored by the browser
-extension). The second is the one that matters for auto-archiving.
+extension). The second is the one that matters for automatic labelling.
 """
 
 import argparse
@@ -201,6 +201,11 @@ def main():
 
     scored = df[df["api_error"].isna()].copy()
     n_errors = len(df) - len(scored)
+    if scored.empty:
+        # Metrics over nothing read as a model scoring 0.0000, and would
+        # overwrite a real report.
+        sys.exit(f"No emails were scored, so there is no result. First error: {df['api_error'].iloc[0]}\n"
+                 f"Is the API running at {args.url}? Start it with: python api_server.py")
 
     y_true = scored["true_label"].astype(int)
     metrics_baseline = compute_metrics(y_true, scored["pred_label"])

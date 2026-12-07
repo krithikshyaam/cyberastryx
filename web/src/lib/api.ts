@@ -1,4 +1,4 @@
-import { settings } from "./settings";
+import { session, settings, type User } from "./settings";
 
 // ── Types (mirror spam_detection/api_server.py) ──────────────────────────────
 
@@ -17,6 +17,10 @@ export interface Classification {
   spam_prob: number;
   ham_prob: number;
   action: string;
+  /** Too little English text for the model to judge. Labelled spam only when evidence is set. */
+  low_evidence?: boolean;
+  /** Why an unreadable email still looks like phishing, e.g. "links to r2.dev". */
+  evidence?: string;
   inference_ms?: number;
   signals?: Signals;
 }
@@ -110,7 +114,23 @@ export interface RetrainRun {
   dataset_size?: number;
   elapsed_sec?: number;
   error?: string;
+  /** Why the quality gate refused the model. */
+  reason?: string;
   metrics?: { accuracy: number; f1: number; precision: number; recall: number; auc: number };
+}
+
+export interface LogEvent {
+  ts: string;
+  level: "INFO" | "WARN" | "ERROR";
+  source: string;
+  message: string;
+}
+
+export interface Notification {
+  ts: string;
+  title: string;
+  body: string;
+  type: "success" | "danger" | "warning" | "info";
 }
 
 export interface ApiKeyRow {
@@ -125,10 +145,24 @@ export interface ScannedEmail {
   subject: string;
   from: string;
   snippet: string;
+  /** The text the model scored. Missing from a workflow imported before this field. */
+  text?: string;
   verdict: string;
   confidence: number;
   risk: number;
   date: string;
+}
+
+/** The signed-in account's own Gmail connection. */
+export interface GmailStatus {
+  /** Whether the server has a Google OAuth client set up at all. */
+  configured: boolean;
+  connected: boolean;
+  address: string | null;
+  connected_at: string | null;
+  checked_at: string | null;
+  /** Set when Google ended the connection; the person must connect again. */
+  problem: string | null;
 }
 
 // ── Errors ───────────────────────────────────────────────────────────────────
@@ -151,10 +185,14 @@ export function errorMessage(err: unknown): string {
 // ── Core request ─────────────────────────────────────────────────────────────
 
 async function request<T>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number } = {}): Promise<T> {
-  const { apiUrl, apiKey } = settings.get();
+  const { apiUrl } = settings.get();
+  // Signing in or up never carries the current session: a wrong password on
+  // the sign-in page must not end the session you already have.
+  const signingIn = path === "/auth/login" || path === "/auth/register";
+  const token = signingIn ? undefined : session.get()?.token;
   const headers: Record<string, string> = {};
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
-  if (apiKey) headers["Authorization"] = "Bearer " + apiKey;
+  if (token) headers["Authorization"] = "Bearer " + token;
 
   let res: Response;
   try {
@@ -171,28 +209,34 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     throw new ApiError("unreachable", `Cannot reach the API at ${apiUrl}. Start it with: python api_server.py`);
   }
 
+  if (res.ok) return (await res.json()) as T;
+
+  let detail = "";
+  try {
+    const body = await res.json();
+    detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail ?? "");
+  } catch {
+    // non-JSON error body
+  }
   if (res.status === 401) {
-    throw new ApiError(
-      "unauthorized",
-      apiKey
-        ? "The API rejected the key. Check it in Settings."
-        : "The API needs a key. Paste one from generate_key.py into Settings.",
-    );
+    // The session expired or was ended elsewhere (signed out, password
+    // changed, account disabled). Dropping it sends the app back to sign-in.
+    if (token) session.end();
+    throw new ApiError("unauthorized", detail || "Sign in to continue.");
   }
   if (res.status === 503) {
     throw new ApiError("loading", "The API is up but its model has not loaded yet.");
   }
-  if (!res.ok) {
-    let detail = "";
-    try {
-      const body = await res.json();
-      detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail ?? "");
-    } catch {
-      // non-JSON error body
-    }
-    throw new ApiError("http", `API returned HTTP ${res.status}${detail ? ": " + detail : ""}`);
+  // Why a scan failed on the n8n side, in a sentence that says what to go and fix.
+  if (detail && (res.status === 502 || res.status === 504)) {
+    throw new ApiError("workflow", detail);
   }
-  return (await res.json()) as T;
+  // Account errors (400/403/409/429), and the API's own 400s such as a refused
+  // address, carry a sentence meant for the person.
+  if (detail && res.status < 500 && (path.startsWith("/auth") || path.startsWith("/admin") || path.startsWith("/v1/inbox") || res.status === 400 || res.status === 403)) {
+    throw new ApiError("http", detail);
+  }
+  throw new ApiError("http", `API returned HTTP ${res.status}${detail ? ": " + detail : ""}`);
 }
 
 // ── Endpoints ────────────────────────────────────────────────────────────────
@@ -220,90 +264,58 @@ export const api = {
       `/feedback/retrain?model_type=baseline&force=${force}`,
       { method: "POST" },
     ),
+
+  // Website accounts (spam_detection/accounts.py)
+  authConfig: () => request<{ has_users: boolean; signup_open: boolean }>("/auth/config", { timeoutMs: 4000 }),
+  login: (email: string, password: string, remember: boolean) =>
+    request<{ token: string; user: User }>("/auth/login", { method: "POST", body: { email, password, remember } }),
+  register: (name: string, email: string, password: string) =>
+    request<{ token: string; user: User }>("/auth/register", { method: "POST", body: { name, email, password } }),
+  logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
+  me: () => request<User>("/auth/me"),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<User>("/auth/password", {
+      method: "POST",
+      body: { current_password: currentPassword, new_password: newPassword },
+    }),
+  users: () => request<User[]>("/admin/users"),
+  createUser: (u: { name: string; email: string; password: string; role: User["role"] }) =>
+    request<User>("/admin/users", { method: "POST", body: u }),
+  updateUser: (id: number, change: { name?: string; role?: User["role"]; active?: boolean; password?: string; webhook_url?: string }) =>
+    request<User>(`/admin/users/${id}`, { method: "PATCH", body: change }),
+  deleteUser: (id: number) => request<{ deleted: number }>(`/admin/users/${id}`, { method: "DELETE" }),
+
+  logs: (level?: string) => request<LogEvent[]>(`/admin/logs${level ? "?level=" + level : ""}`),
+  notifications: () => request<Notification[]>("/admin/notifications"),
+
+  // The signed-in account's inbox: its own connected Gmail, or else its copy
+  // of the n8n workflow.
+  inboxStatus: () => request<{ configured: boolean; n8n_up: boolean; gmail: GmailStatus }>("/v1/inbox/status", { timeoutMs: 6000 }),
+  gmailStatus: () => request<GmailStatus>("/v1/gmail/status", { timeoutMs: 6000 }),
+  /** The Google sign-in address; Google sends the browser back to returnTo. */
+  gmailConnect: (returnTo: string) => request<{ url: string }>("/v1/gmail/connect", { method: "POST", body: { return_to: returnTo } }),
+  gmailDisconnect: () => request<{ disconnected: string }>("/v1/gmail/disconnect", { method: "POST" }),
+  // Fetching and classifying takes a while: ten emails ~15s through n8n, fifty
+  // can take over a minute. The API gives up at 170s.
+  scanInbox: (limit: number, filter: string) =>
+    request<ScannedEmail[]>(`/v1/inbox/scan?limit=${limit}&filter=${encodeURIComponent(filter)}`, { timeoutMs: 180000 }),
 };
 
-// ── Inbox scan (through n8n) ─────────────────────────────────────────────────
-
-// n8n fetches from Gmail and classifies every email before it answers; ten
-// take ~15s, fifty can take over a minute.
-const SCAN_TIMEOUT_MS = 180000;
-
-function n8nOrigin(webhookUrl: string): string | null {
-  try {
-    return new URL(webhookUrl).origin;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Reachability only. This must never GET the webhook itself: that runs the
- * whole workflow (Gmail fetch + classification) every time it is called.
- */
+/** Reachability only: this never runs the workflow. */
 export async function isN8nUp(): Promise<boolean> {
-  const origin = n8nOrigin(settings.get().webhookUrl);
-  if (!origin) return false;
   try {
-    // no-cors: the response is opaque, but the promise only rejects when
-    // nothing answers, which is all this needs to know.
-    await fetch(origin + "/healthz", { mode: "no-cors", signal: AbortSignal.timeout(3000) });
-    return true;
+    return (await api.inboxStatus()).n8n_up;
   } catch {
     return false;
   }
 }
 
-export async function scanInbox(limit: number, filter: string): Promise<ScannedEmail[]> {
-  const { webhookUrl } = settings.get();
-  let res: Response;
+/** End the session on the server, then here. Signing out works even if the API is down. */
+export async function signOut() {
   try {
-    res = await fetch(`${webhookUrl}?limit=${encodeURIComponent(limit)}&filter=${encodeURIComponent(filter)}`, {
-      signal: AbortSignal.timeout(SCAN_TIMEOUT_MS),
-    });
-  } catch (err) {
-    // A browser reports every network-level failure (refused, CORS, an
-    // unregistered webhook) as the same bare "Failed to fetch", so probe to
-    // find out which it was.
-    if (err instanceof DOMException && err.name === "TimeoutError") {
-      throw new ApiError("timeout", `The scan took longer than ${SCAN_TIMEOUT_MS / 1000}s. Try fewer emails.`);
-    }
-    if (!(await isN8nUp())) {
-      throw new ApiError("unreachable", "Cannot reach n8n. Start it, then scan again.");
-    }
-    throw new ApiError(
-      "workflow",
-      "n8n is running but the scan webhook did not answer. In n8n, open “Gmail Spam Detection” and click " +
-        "Publish: the webhook only exists while the workflow is published.",
-    );
-  }
-  if (!res.ok) {
-    throw new ApiError("http", `n8n returned HTTP ${res.status}. Open n8n → Executions to see which node failed.`);
-  }
-
-  const raw = await res.text();
-  if (!raw.trim()) {
-    // n8n answers with an empty 200 when a node in the workflow fails.
-    let apiOk = false;
-    try {
-      apiOk = (await api.health()).status === "ok";
-    } catch {
-      apiOk = false;
-    }
-    throw new ApiError(
-      "workflow",
-      apiOk
-        ? "The n8n workflow failed partway through. Open n8n → Executions to see which node failed."
-        : "The workflow failed at “Classify Email” because the Cyberastryx API is not running. Start it with: python api_server.py",
-    );
-  }
-
-  let data: unknown;
-  try {
-    data = JSON.parse(raw);
+    await api.logout();
   } catch {
-    throw new ApiError("workflow", "n8n returned something that is not JSON: " + raw.slice(0, 120));
+    // Already expired, or the API is unreachable: the local session goes either way.
   }
-  if (Array.isArray(data)) return data as ScannedEmail[];
-  const wrapped = data as { emails?: ScannedEmail[]; results?: ScannedEmail[] };
-  return wrapped.emails ?? wrapped.results ?? [];
+  session.end();
 }

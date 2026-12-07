@@ -31,7 +31,7 @@ OK 2%      Priya — standup moved to 3pm
 
 | Badge | Meaning |
 |---|---|
-| `SPAM n%` | Cleared both bars — this is what the n8n workflow would auto-archive |
+| `SPAM n%` | Cleared both bars — this is what the n8n workflow would label as suspected spam |
 | `CHECK n%` | Model said spam, but below the action threshold |
 | `OK n%` | Model said ham |
 | `···` | Scoring in flight |

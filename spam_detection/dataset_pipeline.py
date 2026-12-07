@@ -49,20 +49,26 @@ def download_file(url: str, dest: Path, desc: str = "") -> bool:
         print(f"  ✓ Already downloaded: {dest.name}")
         return False
     print(f"  ↓ Downloading {desc}...")
+    # Download to a .part file and rename at the end: a download stopped
+    # midway (Ctrl+C, a dropped connection) must not leave a file that the
+    # next run skips as "already downloaded".
+    part = dest.with_name(dest.name + ".part")
     try:
         r = requests.get(url, stream=True, timeout=60)
         r.raise_for_status()
         total = int(r.headers.get("content-length", 0))
-        with open(dest, "wb") as f, tqdm(total=total, unit="B", unit_scale=True) as bar:
+        with open(part, "wb") as f, tqdm(total=total, unit="B", unit_scale=True) as bar:
             for chunk in r.iter_content(chunk_size=8192):
                 f.write(chunk)
                 bar.update(len(chunk))
+        part.replace(dest)
         return True
     except Exception as e:
         print(f"  ✗ Failed to download {desc}: {e}")
-        if dest.exists():
-            dest.unlink()
         return False
+    finally:
+        if part.exists():
+            part.unlink()
 
 
 # ── Dataset 1: SMS Spam Collection (already have it) ─────────────────────────

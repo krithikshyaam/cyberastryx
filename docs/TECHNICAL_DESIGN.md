@@ -59,14 +59,15 @@ flowchart LR
 |---|---|---|
 | API server | `spam_detection/api_server.py` | Loads the model once, classifies text, logs predictions, accepts feedback |
 | Model code | `spam_detection/src/` | Training, text cleaning, inference |
-| n8n workflow | `gmail_spam_detection_workflow.json` | Talks to Gmail; archives spam as it arrives; serves on-demand scans |
+| n8n workflow | `gmail_spam_detection_workflow.json` | Talks to Gmail; labels spam as it arrives; serves on-demand scans |
 | Web site | `web/` | Dashboards, manual analysis, inbox scanner, admin console |
 | Browser extension | `extension/` | Badges each row of the Gmail inbox with a verdict |
 
 **Why this shape.** Only n8n holds Gmail credentials, so neither the model
 code nor the web site ever needs OAuth. The API is the single place that
 touches the model, so every client gets the same answer for the same text.
-The web site reaches Gmail only through n8n's webhook, which is read-only.
+The web site reaches Gmail only through the API, which calls the signed-in
+account's n8n webhook; that path is read-only.
 
 ## 2. Model pipeline
 
@@ -120,14 +121,22 @@ cross-entropy, batch size 64, up to 15 epochs, class weights to offset the
 imbalance, early stopping on validation AUC with patience 3, and the best
 epoch checkpointed to `outputs/models/baseline_bilstm/best_model.keras`.
 
-Measured on the held-out test split (8,831 emails):
+The served model was trained on that corpus plus modern mail: 2024–26 spam
+and phishing (Nazario, untroubled.org, once each), 2026 Apache mailing-list
+mail (three copies each), 515 public Substack newsletters (six) and 818 emails
+from one connected Gmail, inbox as legitimate and Gmail's Spam folder as spam
+(eight copies, each also as a 200-character preview). Measured on the held-out
+test split of the old corpus (8,831 emails):
 
 | Accuracy | Precision | Recall | F1 | ROC AUC |
 |---|---|---|---|---|
-| 0.9947 | 0.9952 | 0.9957 | 0.9955 | 0.9996 |
+| 0.9921 | 0.9950 | 0.9915 | 0.9932 | 0.9994 |
 
-These figures describe the corpus, not a modern inbox. See
-[Limitations](#12-limitations).
+These figures describe the corpus, not a modern inbox. On held-out modern
+mail, under the decision rule: 0.4% of that person's unseen legitimate mail
+(249 emails from 21 senders) is labelled as spam, against 14.9% for the
+previous model; 59–62% of 2024–26 spam and phishing is acted on, against
+18%. See [Limitations](#12-limitations).
 
 ### 2.4 Stage 2 — BERT (optional)
 
@@ -161,7 +170,7 @@ flowchart TD
     B -- yes --> C{"confidence ≥ 0.85?"}
     C -- no --> SUS(["Suspicious<br/>left in the inbox"])
     C -- yes --> D{"Gmail put it in<br/>a category?"}
-    D -- no --> SPAM(["Spam<br/>archived"])
+    D -- no --> SPAM(["Spam<br/>labelled"])
     D -- yes --> E{"spam_prob ≥ 0.99?"}
     E -- yes --> SPAM
     E -- no --> SUS
@@ -242,20 +251,24 @@ flowchart LR
     CJ --> RW["Respond to Webhook"]
     FG -- yes --> IF{"If<br/>decision rule"}
     FG -- no --> STOP(["stop"])
-    IF -- spam --> AL["Add label SPAM"] --> RL["Remove label INBOX"]
+    IF -- spam --> AL["Add label<br/>Cyberastryx: suspected spam"]
     IF -- not spam --> KEEP["Keep in INBOX"]
 ```
 
 - **Edit Fields** builds the text the model sees:
-  `Subject: <subject> From: <sender> <snippet>`, with double quotes replaced by
-  apostrophes and the snippet cut at 2,000 characters. It also records the
+  `Subject: <subject> From: <sender> <body>`, with double quotes replaced by
+  apostrophes and the body cut at 2,000 characters, falling back to the preview
+  when a message has no text. On the test split, preview-length text (200
+  characters) flags 0.57% of legitimate mail at the 0.99 bar and catches 84.5%
+  of spam; 2,000 characters flags 0.11% and catches 94.6%, and more adds
+  nothing. It also records the
   message's Gmail categories.
 - **Classify Email** is an HTTP Request node calling `POST /v1/classify` with
   a Header Auth credential (`Authorization: Bearer <key>`). It sends the Gmail
   message id as `email_id`.
 - **From Gmail Trigger?** stops executions that began at the Webhook before
   any label node. A scan from the web site therefore reads mail but can never
-  label, move or archive it.
+  label or move it.
 - **If** applies the decision rule of section 3.
 - **Code → Respond to Webhook** returns the scan results as JSON with a
   verdict per email: `SPAM`, `SUSPICIOUS` or `CLEAN`.
@@ -300,7 +313,7 @@ sequenceDiagram
     A->>L: append scores and timing, never the text
     A-->>N: label, confidence, spam_prob
     alt decision rule says spam
-        N->>G: add label SPAM, remove label INBOX
+        N->>G: add label "Cyberastryx: suspected spam" (stays in INBOX)
     else
         N->>G: leave in INBOX
     end
@@ -369,9 +382,10 @@ server needs a restart to pick it up.
 manual analysis of an email, a link or an image; an inbox scanner; history;
 analytics; and CSV/JSON export. The admin console shows predictions, the
 dataset, the served model with a retrain control, and API monitoring. All of
-it reads from the endpoints in section 4. Connection details (API address,
-API key, webhook address) are entered in the site's Settings page and kept in
-the browser. Sign-in, user management, system logs and notifications are
+it reads from the endpoints in section 4. People sign in with accounts kept
+by the API (section 10), and admins manage those accounts on the Users page.
+The API address is entered in the site's Settings page and kept in the
+browser. System logs and notifications are
 design-only and labelled as such; see `web/USER_GUIDE.md`.
 
 **Browser extension** (`extension/`, Manifest V3). A content script reads the
@@ -390,6 +404,7 @@ The API keeps its state in plain files, written atomically where it matters:
 |---|---|
 | `api_keys.json` | API keys (name, created, active) |
 | `api_key_usage.json` | Request counts, keyed by a hash of each key |
+| `users.db` | Website accounts and sign-in sessions (SQLite) |
 | `predictions.jsonl` | One line per prediction |
 | `feedback_store.jsonl` | One line per correction |
 | `retrain_history.json` | Outcome of each retrain |
@@ -404,24 +419,47 @@ The environment variables are listed in the README.
 
 ## 10. Security
 
-- **API keys.** Every endpoint except `/health` requires
-  `Authorization: Bearer <key>` once at least one key exists. With no keys the
-  API is open, which is intended for first-run development only. An unreadable
-  key file closes the API (503) rather than opening it.
-- **Key handling.** `/v1/keys` returns masked identifiers. The usage file
-  stores hashes, not keys. The web site keeps the key in `localStorage`, never
-  in source.
-- **CORS** is open (`*`), because the site, the extension and n8n call from
-  different origins. The API key is the control, not the origin.
+- **Two kinds of caller.** Every endpoint except `/health` and the sign-in
+  routes requires `Authorization: Bearer <credential>` once at least one API
+  key or account exists. The credential is either an API key (`sk-spam-…`,
+  for n8n, the extension and scripts) or a website session token (`sess-…`).
+  With neither keys nor accounts the API is open, which is intended for
+  first-run development only. An unreadable key file closes the API (503)
+  rather than opening it.
+- **Roles.** Website accounts are *user* or *admin*. Managing accounts,
+  listing API keys and retraining need an admin account or an API key; an API
+  key is created by whoever runs the server, so it carries full access. The
+  first admin is created on the command line (`manage_users.py`); nobody can
+  grant themselves admin from the site, and the last active admin cannot be
+  removed.
+- **Accounts** (`accounts.py`). Passwords are hashed with scrypt and a
+  per-user salt. A session token is 32 random bytes; only its SHA-256 is
+  stored. Sessions last a day, or 30 days with "keep me signed in", and end on
+  sign-out, a password change, or suspension. Five failed sign-ins lock an
+  email for 15 minutes, and a wrong email takes as long to refuse as a wrong
+  password. Self sign-up is off unless the server runs with `--open-signup`,
+  and creates only *user* accounts.
+- **Key and token handling.** `/v1/keys` returns masked identifiers. The usage
+  file stores hashes, not keys. The web site keeps its session token in
+  `localStorage`, so a script injected into the site could read it.
+- **Network.** The API binds to `127.0.0.1` by default and warns if told
+  otherwise. Browsers may call it only from this machine, plus origins listed
+  in `CYBERASTRYX_ALLOWED_ORIGINS`; n8n, scripts and the extension's service
+  worker are not subject to CORS. Requests over 5 MB are refused, responses
+  carry security headers, and one address gets 30 sign-in attempts a minute.
 - **Gmail access** is held only by n8n through OAuth.
 - **Transport** is plain HTTP on localhost. The API is not meant to be exposed
   to a network as it stands.
-- **The web site's sign-in is not a security boundary.** It accepts any
-  details and stores nothing on a server.
+- **Inboxes.** Each account has one n8n webhook, set by an admin, for its own
+  copy of the workflow. `GET /v1/inbox/scan` calls that webhook, so a person
+  cannot name someone else's, and sends a secret in `X-Cyberastryx-Secret` that
+  stays on the server. The secret protects a webhook only once its n8n node is
+  set to check it. An API key can belong to an account: its predictions count
+  for that account, and it has no admin rights.
 
 ## 11. Testing
 
-`spam_detection/tests/` holds a pytest suite of about 180 tests that runs the
+`spam_detection/tests/` holds a pytest suite of about 265 tests that runs the
 real API in-process against the trained model:
 
 | File | Covers |
@@ -430,6 +468,10 @@ real API in-process against the trained model:
 | `test_decision_rule.py` | Every branch of the decision rule; the text format |
 | `test_key_store.py` | Key creation, revocation, usage counting |
 | `test_api.py` | Response shapes, authentication on every endpoint, input validation, edge-case inputs, statistics, feedback |
+| `test_accounts.py` | Passwords, sessions, sign-up rules, lockout, roles, the last-admin rule |
+| `test_monitoring.py` | Accuracy and error rates from the prediction log |
+| `test_link_guard.py` | Link and image checks refuse local, private and file addresses |
+| `test_inbox.py` | Each account's webhook, the webhook secret, per-account statistics |
 | `test_sample_emails.py` | The model and the rule on `sample_data/sample_emails.csv` |
 
 `sample_data/sample_emails.csv` holds 26 synthetic emails: 8 spam, 10
@@ -438,55 +480,110 @@ HTML, awkward CSV quoting, digits and symbols, and legitimate mail written in
 spam vocabulary). All senders use reserved example domains or invented ones.
 
 The suite requires that every spam sample is caught, that no legitimate sample
-is archived by the decision rule, and that every edge case produces a
+is flagged by the decision rule, and that every edge case produces a
 well-formed result. One test, that the *raw* label is right on all legitimate
 samples, is marked as an expected failure: it documents the first limitation
 below instead of hiding it.
 
-The web site was verified with scripted browser runs during development; it
-has no automated tests in the repository, and neither do the extension or the
+`web/tests/` holds a Vitest suite (`npm test`) for the site's logic and sign-in,
+the extension's content script on a Gmail-shaped page, and the workflow file:
+its real Edit Fields expressions run on both Gmail formats, and the decision
+rule is compared across all four copies. It does not run n8n or Gmail, or
+render the dashboards; those were checked with scripted browser runs during
+development, and the
 n8n workflow.
 
 ## 12. Limitations
 
 **The model**
 
-- **It over-flags modern legitimate mail.** The corpus is Enron- and TREC-era
-  email. On a present-day inbox the raw label marks much ordinary mail as
-  spam: 6 of the 10 legitimate samples, and 14 of 20 in the real-inbox set.
-  The decision rule compensates, but it is a workaround, and it depends on
-  Gmail's own categorisation being right.
+- **Its raw label still over-flags some legitimate mail.** On one person's
+  unseen Gmail it calls 13.7% of legitimate mail spam (the previous model,
+  trained on Enron- and TREC-era mail only, 74.3%). The decision rule
+  compensates, but it is a workaround, and it depends on Gmail's own
+  categorisation being right.
+- **Its modern mail comes from one person.** 818 emails from one Gmail taught
+  it what present-day newsletters, receipts and account mail look like.
+  Someone whose mail is very different (another language, another country's
+  banks) may see more false alarms until their own mail is labelled.
 - **Test accuracy overstates real-world accuracy.** 99.5% is measured on a
   split of the same corpus. A retrained model scored slightly higher on that
-  split yet archived three legitimate emails from the real-inbox set where the
-  original archived none. Test-split metrics alone must not decide which model
+  split yet flagged three legitimate emails from the real-inbox set where the
+  original flagged none. Test-split metrics alone must not decide which model
   is deployed.
-- **English, letters only.** Cleaning keeps a–z. Text in other scripts, digits
-  and symbols all reduce to an empty input.
-- **An empty input is not neutral.** With nothing to read, the model still
-  returns a spam probability around 0.8.
+- **Public modern data alone did not fix it.** Two retrains on 2024–26 spam,
+  2026 mailing-list mail and public newsletters caught 96–99% of held-out
+  modern spam, but the gate refused both: each would label 12 of the 20
+  legitimate real-inbox emails. No public corpus holds modern commercial mail
+  (promotions, receipts, bank and broker updates). Adding one person's own
+  Gmail fixed that, and two choices made the difference: weighting the public
+  phishing once rather than three times (at three, the model learned that any
+  invoice or sign-in alert is phishing), and training on 200-character
+  previews as well as full bodies (the real-inbox set and the extension see
+  previews). The cost is a lower catch rate on modern spam than those refused
+  models, 59–62% rather than 96–99%.
+- **English only.** Cleaning keeps a–z. Text with too few words in the model's
+  vocabulary (other scripts, links or symbols alone) is not scored: the API
+  returns `low_evidence: true` and 50%. The exception is a link that gives it
+  away in any language, free hosting from the strong half of
+  `link_image_checker.FREE_HOSTS` or a raw IP address (`src/predict.py`,
+  `link_evidence`): that is labelled SPAM at 0.9 with an `evidence` reason,
+  which the site shows as Suspicious and the workflow acts on only for mail
+  Gmail has not categorised. Other spam in those languages gets through. It is
+  rare in public 2026 spam traps (13 of about 3,100 modern spam and phishing
+  emails), so there is not enough of it to train on. Latin-script languages
+  such as French share enough words to be scored, unreliably.
 - **Cleaning quirks.** URLs and email addresses are removed outright: the
   placeholders meant to replace them are deleted by the letters-only step. A
   URL inside an HTML attribute also takes the text up to the next space with
   it. These are left as they are because the served model was trained on text
   cleaned this way; fixing them requires retraining and re-evaluating.
-- **Two classes.** There is no separate phishing class, and no categorisation
+- **Two classes.** The email model has no phishing class, and no categorisation
   of spam.
-- **It sees a snippet, not the email.** The workflow sends Gmail's preview
-  text, a sentence or two; the extension sees the even shorter preview in the list view.
+- **The thresholds were chosen on previews.** The workflow and the site's own
+  Gmail connection now send the body (about 2,000 characters, confirmed on
+  live runs), but the real-inbox set holds previews, so the rule is unproven
+  on real full bodies. The extension still sees only the list view's preview.
 
 **The system**
 
-- **Link and image checks are heuristics**, not learned models, and they fetch
-  the URL they are given from the API host.
+- **Link and image checks are mostly heuristics.** `phishing_url_model.py` adds
+  one trained signal, on the hostname only, because every legitimate URL in its
+  dataset is a bare homepage. AUC 0.91 by held-out domain; at its 0.95 bar
+  precision is 99.8% and recall 30%. On real mail it fires for 17.9% of 2025
+  phishing emails with links (Nazario corpus) and 2.3% of legitimate 2026
+  mailing-list emails. Retraining it on 300,000 current phishing domains
+  (Phishing.Database) and the Tranco list scored better on held-out domains
+  but no better on real phishing mail, and flagged `amazon.in` and
+  `mailer.netflix.com`, so it was not adopted: 2025 phishing mostly links to
+  hosts no hostname model can fault, such as google.com, IPFS gateways and
+  docusign.com. The `free_hosting_link` signal covers the free hosts phishing
+  kits sit on. Both together fire for 23.1% of 2025 phishing emails with
+  links, and the free-hosting signal for none of 2,695 legitimate ones. The checks fetch the address
+  they are given from the API host. Through the API they refuse
+  this machine, private networks and local files, redirect hops included; a
+  DNS answer that changes between the check and the fetch is not caught.
 - **The decision rule lives in four places** and has to be changed in all of
-  them together.
-- **Retraining replaces the served model with no quality gate.** Nothing
-  compares the new model against real-inbox mail before it goes live.
+  them together; a test now fails if they differ.
+- **Retraining has a quality gate, on few emails.** `src/quality_gate.py` scores
+  a new BiLSTM on the real-inbox set and the samples with the decision rule,
+  and refuses it if it flags more legitimate mail or catches less spam than
+  the served model. With 30 + 18 emails it catches a worse model but cannot
+  prove a better one. BERT retraining goes through the same gate, judged
+  against the installed BERT.
 - **The real-inbox evaluation set is 30 emails**, and the rule's thresholds
   were chosen on it.
 - **Single process, file-based state.** There is no database and no support
   for several API workers sharing state.
-- **No user accounts.** The web site's sign-in, user management, logs and
-  notifications are interface only.
-- **Local deployment only.** No HTTPS, no rate limiting, open CORS.
+- **Accounts are basic.** No email (so no verification or reset links), no
+  two-factor sign-in, no sign-in with Google. Each person connects their own
+  Gmail on the site (`gmail_link.py`): scans and labelling act only on the
+  signed-in account's Gmail, one Gmail per account, with the access stored
+  encrypted. While the Google app is in Testing mode, people must be listed as
+  test users and reconnect every 7 days. Corrections and retraining are
+  shared by all accounts.
+- **Not ready for the public internet as it stands.** The API has no HTTPS of
+  its own, so it needs a reverse proxy. Behind one, the sign-in rate limit
+  counts visitors only if `CYBERASTRYX_TRUSTED_PROXIES` names the proxy.
+  Session tokens are in `localStorage`. See *Deployment* in
+  `PRODUCTION_GUIDE.md`.

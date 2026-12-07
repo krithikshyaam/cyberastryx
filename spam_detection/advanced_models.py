@@ -25,6 +25,11 @@ import json
 import time
 import argparse
 import logging
+
+# TensorFlow before pandas: on some Windows installs, loading pandas first
+# makes TensorFlow's native DLL fail to initialise.
+import tensorflow  # noqa: F401
+
 import numpy as np
 import pandas as pd
 from pathlib import Path

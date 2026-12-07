@@ -130,6 +130,48 @@ def test_edge_case_text_is_classified_without_error(client, name):
     assert_valid_classification(response.json())
 
 
+@pytest.mark.parametrize("name", ["empty string", "digits and symbols", "non-english and emoji", "links only"])
+def test_unreadable_text_is_an_abstention_not_a_score(client, name):
+    body = client.post("/v1/classify", json={"text": EDGE_TEXTS[name]}).json()
+    assert body["low_evidence"] is True
+    assert body["label"] == "HAM" and body["spam_prob"] == 0.5
+
+
+@pytest.mark.parametrize("text,evidence", [
+    ("您的账户已被暂停 请立即验证 https://bafybeigd.ipfs.dweb.link/login.html", "links to dweb.link"),
+    ("Ваш аккаунт заблокирован https://pub-9f3a.r2.dev/verify", "links to r2.dev"),
+    ("தயவுசெய்து சரிபார்க்கவும் http://185.12.4.9/secure", "links to a raw IP address"),
+    ("請確認 https://cloudflare-ipfs.com/ipfs/bafybeigd/index.html", "links to an IPFS gateway"),
+])
+def test_unreadable_mail_with_phishing_links_is_suspicious_not_ignored(client, text, evidence):
+    body = client.post("/v1/classify", json={"text": text}).json()
+    assert body["low_evidence"] is True and body["evidence"] == evidence
+    assert body["label"] == "SPAM" and body["spam_prob"] == 0.9
+    # Under the 0.99 bar, so mail Gmail has categorised is never acted on.
+    assert body["spam_prob"] < 0.99
+
+
+@pytest.mark.parametrize("text", [
+    "您好 会议改到星期四 https://docs.google.com/document/d/1",
+    "நன்றி https://github.com/apache/kafka/pull/1",
+    "請參閱 https://mysite.vercel.app/notes",
+])
+def test_unreadable_mail_with_everyday_links_still_abstains(client, text):
+    body = client.post("/v1/classify", json={"text": text}).json()
+    assert body["low_evidence"] is True and "evidence" not in body
+    assert body["label"] == "HAM" and body["spam_prob"] == 0.5
+
+
+def test_a_low_threshold_cannot_turn_an_abstention_into_spam(client):
+    body = client.post("/v1/classify", json={"text": EDGE_TEXTS["non-english and emoji"], "threshold": 0.1}).json()
+    assert body["label"] == "HAM"
+
+
+def test_readable_english_is_not_flagged(client):
+    body = client.post("/v1/classify", json={"text": "Can we move our meeting to Thursday afternoon please"}).json()
+    assert "low_evidence" not in body
+
+
 @pytest.mark.parametrize("body", [{}, {"text": None}, {"text": 123}, {"text": ["a", "b"]}, {"message": "hi"}])
 def test_missing_or_wrongly_typed_text_is_rejected(client, body):
     assert client.post("/v1/classify", json=body).status_code == 422
@@ -343,3 +385,72 @@ def test_predictions_are_logged_to_the_state_directory(client, api_server, state
     client.post("/v1/classify", json={"text": "hello"})
     assert str(api_server.prediction_logger.path) == os.path.join(state_dir, "predictions.jsonl")
     assert os.path.getsize(api_server.prediction_logger.path) > 0
+
+
+# ── Hardening ────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("origin,allowed", [
+    ("http://127.0.0.1:5173", True),
+    ("http://localhost:4173", True),
+    ("https://evil.example", False),
+    ("http://127.0.0.1.evil.example", False),
+])
+def test_browsers_may_call_only_from_this_machine(client, origin, allowed):
+    response = client.get("/health", headers={"Origin": origin})
+    assert ("access-control-allow-origin" in response.headers) is allowed
+
+
+def test_security_headers_are_set(client):
+    headers = client.get("/health").headers
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["x-frame-options"] == "DENY"
+    assert "cache-control" in client.get("/auth/config").headers
+
+
+def test_an_oversized_request_is_refused(client, api_server):
+    response = client.post("/v1/classify", json={"text": "x" * (api_server.MAX_BODY_BYTES + 1)})
+    assert response.status_code == 413
+
+
+def test_too_many_sign_in_attempts_from_one_address_are_refused(client):
+    import accounts
+
+    body = {"email": "a@example.com", "password": "wrong password"}
+    codes = [client.post("/auth/login", json=dict(body, email=f"u{i}@example.com")).status_code
+             for i in range(accounts.MAX_ATTEMPTS_PER_MINUTE + 1)]
+    assert codes[0] == 401 and codes[-1] == 429
+
+
+def _exhaust(client, forwarded_for):
+    import accounts
+
+    headers = {"X-Forwarded-For": forwarded_for}
+    return [client.post("/auth/login", json={"email": f"u{i}@example.com", "password": "wrong password"}, headers=headers).status_code
+            for i in range(accounts.MAX_ATTEMPTS_PER_MINUTE + 1)]
+
+
+def test_behind_a_trusted_proxy_each_client_has_its_own_limit(client, api_server, monkeypatch):
+    monkeypatch.setattr(api_server, "TRUSTED_PROXIES", {"testclient"})
+    assert _exhaust(client, "203.0.113.7")[-1] == 429
+    other = client.post("/auth/login", json={"email": "x@example.com", "password": "wrong password"},
+                        headers={"X-Forwarded-For": "198.51.100.2"})
+    assert other.status_code == 401
+
+
+def test_a_forged_forwarded_for_header_is_ignored(client, api_server, monkeypatch):
+    monkeypatch.setattr(api_server, "TRUSTED_PROXIES", set())
+    # Each request claims a new address, but they all come from one client.
+    import accounts
+    codes = [client.post("/auth/login", json={"email": f"u{i}@example.com", "password": "wrong password"},
+                         headers={"X-Forwarded-For": f"203.0.113.{i}"}).status_code
+             for i in range(accounts.MAX_ATTEMPTS_PER_MINUTE + 1)]
+    assert codes[-1] == 429
+
+
+def test_the_client_is_the_last_hop_our_proxy_did_not_add(api_server, monkeypatch):
+    from starlette.requests import Request
+
+    monkeypatch.setattr(api_server, "TRUSTED_PROXIES", {"127.0.0.1", "10.0.0.5"})
+    scope = {"type": "http", "client": ("127.0.0.1", 1), "headers": [(b"x-forwarded-for", b"6.6.6.6, 203.0.113.7, 10.0.0.5")]}
+    # 6.6.6.6 was written by the client itself; 203.0.113.7 is who reached our proxy.
+    assert api_server.client_address(Request(scope)) == "203.0.113.7"
