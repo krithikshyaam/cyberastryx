@@ -125,7 +125,9 @@ The served model was trained on that corpus plus modern mail: 2024–26 spam
 and phishing (Nazario, untroubled.org, once each), 2026 Apache mailing-list
 mail (three copies each), 515 public Substack newsletters (six) and 818 emails
 from one connected Gmail, inbox as legitimate and Gmail's Spam folder as spam
-(eight copies, each also as a 200-character preview). Measured on the held-out
+(eight copies, each also as a 200-character preview). `modern_data.py`
+rebuilds this mix on any machine into the git-ignored `data/modern/`, and
+`python -m src.trainer --model baseline --modern` trains with it. Measured on the held-out
 test split of the old corpus (8,831 emails):
 
 | Accuracy | Precision | Recall | F1 | ROC AUC |

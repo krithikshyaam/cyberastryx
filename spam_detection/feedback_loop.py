@@ -362,6 +362,12 @@ class RetrainManager:
             from src import trainer
 
             splits, dataset_size = self.augmenter.build_splits(self.store.load_all())
+            # Without the modern mail a retrain would forget it, and the
+            # quality gate would refuse the result.
+            import modern_data
+            splits, held = modern_data.extend(splits)
+            if held is not None:
+                log.info(f"Added the modern mail in {modern_data.MODERN_DIR} ({len(splits[0]):,} training rows)")
 
             if model_type == "baseline":
                 y_test, y_pred_prob = trainer.train_baseline(splits)

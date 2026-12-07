@@ -319,21 +319,39 @@ if __name__ == "__main__":
     parser.add_argument("--model", choices=["baseline", "transformer"], default="baseline")
     parser.add_argument("--skip-gate", action="store_true",
                         help="Install the new model even if it does worse on real mail than the installed one")
+    parser.add_argument("--modern", action="store_true",
+                        help="Add the modern mail in data/modern/ (build it with modern_data.py)")
     args = parser.parse_args()
 
     setup_gpu()
     os.makedirs(config.REPORTS_DIR, exist_ok=True)
 
+    splits, held = None, None
+    if args.modern:
+        import modern_data
+
+        splits, held = modern_data.extend(split_dataset(load_dataset()))
+        if held is None:
+            raise SystemExit("No modern data on this machine. Build it first: python modern_data.py --download")
+        print(f"Modern mail added: {len(splits[0]):,} training rows; {len(held):,} held out to measure on.")
+
     if args.model == "baseline":
         try:
-            train_baseline(gate=not args.skip_gate)
+            train_baseline(splits, gate=not args.skip_gate)
         except quality_gate.QualityGateRejected as e:
             print(f"\nNOT INSTALLED: {e}")
             print(f"The served model is unchanged. The new one is in {config.BASELINE_MODEL_PATH}.staging")
             raise SystemExit(1)
+        if held is not None:
+            model, tokenizer = load_baseline_model(), SpamTokenizer.load()
+            readable = lambda texts: np.array([tokenizer.is_readable(t) for t in texts])
+            score = lambda texts: model.predict(tokenizer.encode(texts), verbose=0).flatten() * readable(texts)
+            print("\nOn modern mail it never saw (the decision rule applied):")
+            for name, value in modern_data.evaluate(score, held).items():
+                print(f"  {name}: {value}")
     else:
         try:
-            train_transformer(gate=not args.skip_gate)
+            train_transformer(splits, gate=not args.skip_gate)
         except quality_gate.QualityGateRejected as e:
             print(f"\nNOT INSTALLED: {e}")
             print(f"The installed model is unchanged. The new one is in {config.TRANSFORMER_MODEL_PATH}.staging")

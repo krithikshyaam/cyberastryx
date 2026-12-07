@@ -1,10 +1,11 @@
 tensorflow>=2.16.0
-keras>=3.10          # the checked-in best_model.keras was saved with 3.10.0
+keras>=3.15          # the checked-in best_model.keras was saved with 3.15.1
 transformers>=5.0.0
 torch
 scikit-learn
 pandas
-pyarrow              # reads data/processed_data_clean.parquet
+pyarrow              # reads data/processed_data_clean.parquet and data/modern/
+py7zr                # modern_data.py: opens the untroubled.org spam archives
 numpy
 nltk
 matplotlib

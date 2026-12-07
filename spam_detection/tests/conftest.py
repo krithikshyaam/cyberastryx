@@ -19,6 +19,8 @@ os.environ["CYBERASTRYX_STATE_DIR"] = _STATE_DIR
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 # No background Gmail labelling: tests run passes themselves (test_gmail.py).
 os.environ["CYBERASTRYX_GMAIL_POLL_SEC"] = "0"
+# Modern training data (modern_data.py) on this machine must not reach the tests.
+os.environ["CYBERASTRYX_MODERN_DIR"] = os.path.join(_STATE_DIR, "modern")
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_DIR)

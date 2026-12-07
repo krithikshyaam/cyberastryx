@@ -212,12 +212,17 @@ unauthenticated requests, which is meant for first-run development only.
 Run these from inside `spam_detection/`, as modules. The code imports `src.*`,
 so `python src/trainer.py` fails with `No module named 'src'`.
 
-**Stage 1 — BiLSTM.** About 15 minutes on a CPU.
+**Stage 1 — BiLSTM.** About 15 minutes on a CPU for the old corpus alone,
+about 45 with the modern mail.
 
 ```bash
 cd spam_detection
-python -m src.trainer --model baseline
+python -m src.trainer --model baseline --modern    # with the modern mail (below)
+python -m src.trainer --model baseline             # the old corpus only
 ```
+
+Retrain with `--modern`. The served model learned modern mail from it, and a
+retrain without it forgets that; the quality gate then refuses the result.
 
 **Stage 2 — BERT.** Fine-tunes `bert-base-uncased`. Practical on a GPU; many
 hours on a CPU.
@@ -236,6 +241,66 @@ python -m src.predict --model baseline --text "Congratulations! You've won $1000
 Training saves the model under `outputs/models/`, evaluation plots under
 `outputs/reports/`, and the test metrics next to a fingerprint of the model
 file, which is how the API knows which metrics belong to the model it serves.
+
+### Modern mail
+
+The old corpus is Enron- and TREC-era email. The served model also learned
+from modern mail, which is not in the repository: it is downloaded or read
+fresh into `spam_detection/data/modern/`, which git ignores.
+
+```bash
+cd spam_detection
+python modern_data.py --download        # public sources, about 400 MB, 10-20 minutes
+python modern_data.py --gmail you@example.com   # optional: that account's own Gmail
+python modern_data.py --status          # what is there
+python -m src.trainer --model baseline --modern
+```
+
+- `--download` fetches the Nazario phishing corpus, the untroubled.org spam
+  trap, Apache public mailing lists and public Substack newsletters. They are
+  for local training only and keep their owners' terms.
+- `--gmail` reads a website account's own Gmail, read-only, through its
+  [Gmail connection](#connecting-gmail): the inbox as legitimate mail,
+  Gmail's Spam folder as spam, leaving out anything Cyberastryx labelled.
+  Use it only for an account whose owner has agreed. Public data alone does
+  not pass the quality gate (it learns that real invoices and sign-in alerts
+  look like phishing); a person's own mail is what taught the served model
+  modern newsletters, receipts and account mail.
+- A quarter of each source, by sender or campaign, is kept out of training.
+  After training, the trainer reports what the model does to it, and the
+  same quarter is held out on every machine.
+- Feedback retrains (`feedback_loop.py --retrain`, Admin → Retrain) add the
+  modern mail by themselves whenever `data/modern/` has it.
+
+### Training on another computer
+
+Everything needed is in the repository except the modern mail, which each
+computer builds for itself.
+
+1. Clone it and install: `pip install -r spam_detection/requirements.txt`
+   (Python 3.10–3.12).
+2. `python modern_data.py --download` in `spam_detection/`.
+3. Optionally add a Gmail account's mail. That needs the website running on
+   that computer, with `google_client.json` and the account connected through
+   **Connect Gmail**; accounts and Gmail connections do not travel with the
+   repository.
+4. `python -m src.trainer --model baseline --modern`. It is installed only if
+   it passes the quality gate against the model already in the repository.
+5. Commit `outputs/models/baseline_bilstm/best_model.keras`,
+   `outputs/models/tokenizer.json` and `outputs/reports/`, and pull them
+   where the API runs. Restart the API to load the new model.
+
+**Using an NVIDIA GPU.** TensorFlow, which trains the BiLSTM, has no GPU
+support on native Windows since version 2.11. On Windows, train inside
+[WSL2](https://www.tensorflow.org/install/pip#windows-wsl2): install Ubuntu
+with `wsl --install`, then the current NVIDIA driver on Windows (not inside
+Ubuntu), then in Ubuntu `pip install "tensorflow[and-cuda]"` and the rest of
+`requirements.txt`. `python -c "import tensorflow as tf;
+print(tf.config.list_physical_devices('GPU'))"` should list the card. On
+Linux the same pip command is enough. BERT trains in PyTorch, which uses the
+GPU on Windows directly once a CUDA build of PyTorch is installed. A 4 GB
+card such as an RTX 3050 Laptop fits the BiLSTM easily; for BERT lower
+`TRANSFORMER["batch_size"]` in `src/config.py` to 8 if it runs out of memory.
 
 ### Dataset
 

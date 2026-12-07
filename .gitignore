@@ -27,6 +27,7 @@ spam_detection/outputs/monitoring/*.csv
 spam_detection/outputs/monitoring/dashboard.html
 spam_detection/outputs/evaluation/
 spam_detection/data/raw/
+spam_detection/data/modern/
 spam_detection/data/feedback_store.jsonl
 spam_detection/data/retrain_history.json
 spam_detection/data/augmented_dataset.csv
